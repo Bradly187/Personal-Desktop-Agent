@@ -3,9 +3,14 @@ import json
 import logging
 import re
 import webbrowser
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Mapping, Optional, TYPE_CHECKING
 from pathlib import Path
 
+from core.action_lifecycle import ActionIdentity, ActionOutcome
+from core.approval_authority import (
+    action_digest, content_digest, step_action_digest,
+)
+from core.atomic_file import atomic_write_text
 from inference.executors.git_executor import git_status, git_diff, git_commit, git_checkout, github_pr
 from inference.executors.terminal_executor import run_terminal
 from inference.executors.web_executor import fetch_url, capture_screenshot
@@ -27,6 +32,40 @@ log = logging.getLogger(__name__)
 
 _CONFIRM_DIFF_MAX_LINES = 400   # spec: chat-workbench-parity R5.1
 
+
+async def prepare_file_candidate(agent: "DevAgent", step: AgentStep) -> tuple[str, str]:
+    """Authorize and resolve the exact bytes for a pending file action off-loop."""
+    action = step.action.upper()
+    target = (step.args or "").strip()
+    decision = await asyncio.to_thread(
+        agent._execution_scope.authorize_path, target, operation=action
+    )
+    if not decision.allowed or decision.canonical_path is None:
+        raise PermissionError(decision.reason or f"{action} denied")
+    target = str(decision.canonical_path)
+    step.args = target
+    edit_format = (
+        SEARCH_REPLACE if action == "EDIT_FILE"
+        else agent._router.edit_format_for(agent._active_plan_model)
+    )
+    new_text = await asyncio.to_thread(
+        apply_edit, target, step.body, edit_format, agent._edit_applier
+    )
+    return target, new_text
+
+
+def _taint_terminal_work(agent) -> None:
+    """Monotonically downgrade the active plan after retrieved/external data."""
+    from inference.sandbox import WorkTrust, combine_work_trust
+
+    current = getattr(
+        agent, "_active_work_trust", WorkTrust.AUTONOMOUS_OR_UNTRUSTED
+    )
+    agent._active_work_trust = combine_work_trust(
+        current, WorkTrust.AUTONOMOUS_OR_UNTRUSTED
+    )
+
+
 async def execute_step(agent: "DevAgent", step: AgentStep) -> str:
     action = step.action.upper()
 
@@ -38,75 +77,71 @@ async def execute_step(agent: "DevAgent", step: AgentStep) -> str:
         # regardless of the model's per-model WRITE_FILE knob; WRITE_FILE
         # uses the configured format (whole_file / hashline). Both share the
         # same lint gate, Critic, snapshot, and tester path below.
-        target = (step.args or "").strip()
-        fmt_override = SEARCH_REPLACE if action == "EDIT_FILE" else None
+        # Resolve the exact candidate before any authority check. Upfront plan
+        # approval computed the same material without writing; execution repeats
+        # it against current target state, so drift changes the digest and forces
+        # a fresh per-operation approval. This candidate is the only text written.
+        target, new_text = await prepare_file_candidate(agent, step)
 
         if agent._critic is None or not agent._critic_enabled:
-            # ── Legacy path (Critic OFF) — byte-identical to pre-feature ──
-            # (The edit is applied AFTER approval here, so the chat card can
-            # only carry the target path - no diff exists yet; R5.4.)
             if not await confirm_destructive_op(
                 agent,
                 f"Approve writing file {target[:60]}?",
                 card={"file_path": target},
+                step=step,
+                canonical_path=target,
+                content=new_text,
             ):
                 return f"{action} cancelled by user"
-            # Lint-gate + format-aware apply BEFORE snapshot/write so a
-            # syntactically broken (or non-matching) edit fails closed (file
-            # untouched) and the loop replans with a diagnostic
-            # (specs/edit-format-aci R1, R2, R5). An EditError raised here
-            # marks the step failed (both verbs are non-retryable) → replan;
-            # nothing is snapshotted or written.
-            new_text = await asyncio.to_thread(
-                apply_edit, step.args, step.body, fmt_override or agent._router.edit_format_for(agent._active_plan_model), agent._edit_applier
-            )
-            # Snapshot BEFORE writing so a saga rollback restores an
-            # overwritten file instead of deleting it. Captured even though
-            # we're about to write — if the write fails, no compensation is
-            # registered anyway.
             step.comp_args = json.dumps(await asyncio.to_thread(
-                agent._saga_manager._snapshot_for_write, step.args
+                agent._saga_manager.snapshot_for_write, target
             ))
-            result = await asyncio.to_thread(write_file, step.args, new_text)
+            result = await asyncio.to_thread(write_file, target, new_text)
             return await agent._maybe_run_tester(step, result)
 
-        # ── Critic-enabled path (specs/dev-agent-critic) ────────────────
-        # Apply (lint gate) FIRST so the Critic reviews the actual resulting
-        # text; an EditError still fails closed → replan (unchanged). The
-        # Critic runs BEFORE the approval gate so it can escalate it.
-        new_text = await asyncio.to_thread(
-            apply_edit, step.args, step.body, fmt_override or agent._router.edit_format_for(agent._active_plan_model), agent._edit_applier
-        )
+        # The Critic reviews the already-resolved candidate before authority is
+        # claimed. It may block or force its own distinct exact-action request.
         verdict = await agent._critic_review(step, new_text)
         if verdict.decision in (REVISE, BLOCK):
-            # No write, no snapshot/compensation — the diagnostic becomes the
-            # step result the replan loop reacts to (R1.4, R1.6, R2.4).
             return agent._critic_reject_message(step, verdict)
-        # PASS: a non-pass-confidence verdict forces an explicit confirm even
-        # for an upfront-authorized plan; it can never WEAKEN an existing gate
-        # (R2.2, R2.3). new_text exists here, so the chat approval card can
-        # show the exact pending diff (specs/chat-workbench-parity R5.1).
         if not await confirm_destructive_op(
             agent, f"Approve writing file {target[:60]}?", force=verdict.escalate,
             card={"file_path": target,
                   "diff": await asyncio.to_thread(
-                      diff_for_confirm, step.args, new_text)},
+                      diff_for_confirm, target, new_text)},
+            step=step,
+            canonical_path=target,
+            content=new_text,
         ):
             return f"{action} cancelled by user"
         step.comp_args = json.dumps(await asyncio.to_thread(
-            agent._saga_manager._snapshot_for_write, step.args
+            agent._saga_manager.snapshot_for_write, target
         ))
-        result = await asyncio.to_thread(write_file, step.args, new_text)
+        result = await asyncio.to_thread(write_file, target, new_text)
         return await agent._maybe_run_tester(step, result)
 
     if action == "RUN_TERMINAL":
         cmd = step.args or step.body
+        cwd_decision = await asyncio.to_thread(
+            agent._execution_scope.authorize_cwd, None
+        )
+        if not cwd_decision.allowed or cwd_decision.canonical_path is None:
+            raise PermissionError(cwd_decision.reason or "RUN_TERMINAL cwd denied")
+        cwd = str(cwd_decision.canonical_path)
         if not await confirm_destructive_op(
             agent, f"Approve running command: {cmd.strip()[:60]}?",
             card={"command": cmd.strip()[:500]},
+            step=step,
+            canonical_cwd=cwd,
         ):
             return "RUN_TERMINAL cancelled by user"
-        return await asyncio.to_thread(run_terminal, cmd)
+        return await asyncio.to_thread(
+            run_terminal,
+            cmd,
+            cwd=cwd,
+            work_trust=getattr(agent, "_active_work_trust", None),
+            containment_policy=getattr(agent, "_containment_policy", None),
+        )
 
     if action == "EXPLAIN":
         # Return text to the caller; no desktop action
@@ -145,35 +180,49 @@ async def execute_step(agent: "DevAgent", step: AgentStep) -> str:
 
     # ── Git-native verbs (roadmap item #3) ──────────────────────────────
 
+    async def authorized_git_cwd() -> str:
+        decision = await asyncio.to_thread(
+            agent._execution_scope.authorize_cwd, None
+        )
+        if not decision.allowed or decision.canonical_path is None:
+            raise PermissionError(decision.reason or f"{action} cwd denied")
+        return str(decision.canonical_path)
+
     if action == "GIT_STATUS":
-        return await asyncio.to_thread(git_status)
+        cwd = await authorized_git_cwd()
+        return await asyncio.to_thread(git_status, cwd=cwd)
 
     if action == "GIT_DIFF":
         # args: optional "--staged" or a file path
         flags = (step.args or "").strip()
-        return await asyncio.to_thread(git_diff, flags)
+        cwd = await authorized_git_cwd()
+        return await asyncio.to_thread(git_diff, flags, cwd=cwd)
 
     if action == "GIT_COMMIT":
         # args: commit message
         msg = (step.args or step.body or "").strip()
         if not msg:
             raise ValueError("GIT_COMMIT requires a commit message")
+        cwd = await authorized_git_cwd()
         if not await confirm_destructive_op(
             agent, f"Approve git commit: {msg[:60]}?",
             card={"command": f"git commit -m {msg[:200]!r}"},
+            step=step, canonical_cwd=cwd,
         ):
             return "GIT_COMMIT cancelled by user"
-        return await asyncio.to_thread(git_commit, msg)
+        return await asyncio.to_thread(git_commit, msg, cwd=cwd)
 
     if action == "GIT_CHECKOUT":
         # args: [-b] <branch>
         branch_args = (step.args or "").strip()
+        cwd = await authorized_git_cwd()
         if not await confirm_destructive_op(
             agent, f"Approve git checkout {branch_args[:40]}?",
             card={"command": f"git checkout {branch_args[:200]}"},
+            step=step, canonical_cwd=cwd,
         ):
             return "GIT_CHECKOUT cancelled by user"
-        return await asyncio.to_thread(git_checkout, branch_args)
+        return await asyncio.to_thread(git_checkout, branch_args, cwd=cwd)
 
     # ── GitHub integration (roadmap item #3) ────────────────────────────
 
@@ -183,11 +232,13 @@ async def execute_step(agent: "DevAgent", step: AgentStep) -> str:
         body = (step.body or "").strip()
         if not title:
             raise ValueError("GITHUB_PR requires a title in args")
+        cwd = await authorized_git_cwd()
         if not await confirm_destructive_op(
-            agent, f"Approve opening pull request: {title[:60]}?"
+            agent, f"Approve opening pull request: {title[:60]}?",
+            step=step, canonical_cwd=cwd,
         ):
             return "GITHUB_PR cancelled by user"
-        return await asyncio.to_thread(github_pr, title, body)
+        return await asyncio.to_thread(github_pr, title, body, cwd=cwd)
 
     # ── Web retrieval (roadmap item #3) ─────────────────────────────────
 
@@ -195,10 +246,14 @@ async def execute_step(agent: "DevAgent", step: AgentStep) -> str:
         url = (step.args or step.body or "").strip()
         if not url:
             raise ValueError("FETCH_URL requires a URL")
-        return await fetch_url(url)
+        result = await fetch_url(url)
+        _taint_terminal_work(agent)
+        return result
 
     if action in ("SKILL_QUERY", "SKILL_CALL"):
-        return await execute_skill_step(agent, step)
+        result = await execute_skill_step(agent, step)
+        _taint_terminal_work(agent)
+        return result
 
     if action == "SEARCH_PERSONAL":
         # Read-only semantic search over the user's own documents. Results
@@ -227,6 +282,7 @@ async def execute_step(agent: "DevAgent", step: AgentStep) -> str:
                 return "[personal search result withheld — flagged as potentially unsafe]"
         except Exception as exc:
             log.debug("SEARCH_PERSONAL taint check failed: %s", exc)
+        _taint_terminal_work(agent)
         return f"{_RAG_OPEN_FENCE}\n{body}\n{_RAG_CLOSE_FENCE}"
 
     # Fall through: accessibility verbs → CommandExecutor
@@ -237,9 +293,28 @@ async def execute_step(agent: "DevAgent", step: AgentStep) -> str:
             action=action,
             source="dev_agent",
             params=_parse_accessibility_params(action, step.args),
+            trace_id=agent._active_trace_id,
+            action_id=step.action_id,
+            run_id=step.run_id,
+            step_num=step.step_num,
         )
-        result_dict = await agent._coordinator._executor.execute(action_cmd)
-        return json.dumps(result_dict)
+        executor = agent._coordinator._executor
+        if hasattr(executor, "execute_with_registry"):
+            result_dict = await executor.execute_with_registry(
+                action_cmd, agent._action_registry
+            )
+        else:
+            result_dict = await executor.execute(action_cmd)
+        return ActionOutcome.from_dict(
+            result_dict,
+            identity=ActionIdentity(
+                step.action_id,
+                action,
+                agent._active_trace_id,
+                step.run_id,
+                step.step_num,
+            ),
+        )
 
     return f"No executor for action: {action}"
 
@@ -293,10 +368,9 @@ def diff_for_confirm(path_str: str, new_text: str) -> str:
 
 def write_file(path_str: str, content: str) -> str:
     path = Path(path_str.strip().strip("'\""))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    log.info("DevAgent: wrote %d bytes to %s", len(content), path)
-    return f"Written {len(content)} bytes to {path}"
+    byte_count = atomic_write_text(path, content)
+    log.info("DevAgent: wrote %d bytes to %s", byte_count, path)
+    return f"Written {byte_count} bytes to {path}"
 
 def read_file(path_str: str, max_chars: int = 8000) -> str:
     """Read a file and return its contents (truncated to max_chars)."""
@@ -322,35 +396,86 @@ def grep(pattern: str, search_path: str, max_lines: int = 100) -> str:
     result = _search.search_text(pattern, search_path, max_lines, scopes=None)
     return _search.format_grep_result(result, pattern, search_path, max_lines)
 
-async def confirm_destructive_op(agent, description: str, *, force: bool = False,
-                                  card: Optional[dict] = None) -> bool:
-    """Speak the action description and wait for voice confirmation.
+async def confirm_destructive_op(
+    agent,
+    description: str,
+    *,
+    force: bool = False,
+    card: Optional[dict] = None,
+    step: AgentStep | None = None,
+    canonical_path: str | None = None,
+    canonical_cwd: str | None = None,
+    content: str | bytes | None = None,
+    approval_action: str | None = None,
+    security_args: Mapping[str, Any] | None = None,
+    exact_digest: str | None = None,
+) -> bool:
+    """Authorize one exact destructive action through the typed authority.
 
-    This op is destructive by definition, so it fails SAFE to DENY: only an
-    explicit spoken "yes" (or a prior whole-plan authorization) proceeds.
-    Silence, an ambiguous reply, or unavailable TTS/microphone all return
-    False — the op is skipped rather than run without clear consent. Mirrors
-    the hardened voice approval gate (approval_hook.py, timeout→reject).
-
-    ``force`` bypasses the upfront-plan-authorization short-circuit so the
-    Critic can ESCALATE a risky edit to an explicit confirm (specs/dev-agent-
-    critic R2.2). It only ever ADDS friction — it can never weaken a gate.
-
-    ``card`` (specs/chat-workbench-parity R5) is optional extra context for
-    the in-chat approval card — {file_path, diff} for a pending write or
-    {command} for a terminal/git op. Only used when a chat request is in
-    flight; the yes/no authority is unchanged (signal file / voice).
+    Every responder receives the request nonce and digest and publishes an exact
+    ``ApprovalResponse``.  Only ``ApprovalAuthority`` consumes that response and
+    issues the one-use grant. Critic force keeps its distinct digest and request.
     """
-    # If the user already approved the entire plan upfront, skip per-op
-    # confirmation — unless a caller (the Critic) forces an explicit confirm.
-    if agent._plan_authorized and not force:
-        log.info("DevAgent._confirm: skipping (plan authorized) — %s", description)
+    trace_id = agent._active_trace_id or ""
+    goal = agent._current_goal or ""
+    approval_context = "critic_force" if force else "operation"
+    if exact_digest is not None:
+        digest = exact_digest
+    elif step is not None:
+        digest = step_action_digest(
+            step,
+            trace_id=trace_id,
+            goal=goal,
+            canonical_path=canonical_path,
+            canonical_cwd=canonical_cwd,
+            content=content,
+            approval_context=approval_context if force else "plan",
+        )
+    else:
+        digest = action_digest(
+            action=approval_action or "DESTRUCTIVE_OP",
+            trace_id=trace_id,
+            goal=goal,
+            canonical_path=canonical_path,
+            canonical_cwd=canonical_cwd,
+            security_args=dict(security_args or {}),
+            body_hash=content_digest(content or ""),
+            step_identity={},
+            approval_context=approval_context,
+        )
+
+    if not force and agent._approval_authority.claim_grant(
+        agent._approval_grant, digest
+    ):
+        log.info("DevAgent._confirm: exact plan grant claimed — %s", description)
         return True
 
-    # Serialize: DAG waves may run two destructive steps concurrently;
-    # overlapping TTS prompts + mic captures would garble both answers.
     async with agent._confirm_lock:
-        return await confirm_destructive_op_locked(agent, description, card=card)
+        try:
+            request = agent._approval_authority.create_request(
+                trace_id=trace_id,
+                action_digest=digest,
+                description=description,
+            )
+        except Exception as exc:
+            log.info("DevAgent._confirm: authority unavailable (%s) — DENY", exc)
+            return False
+        try:
+            await confirm_destructive_op_locked(
+                agent, request, description, card=card
+            )
+        except Exception as exc:
+            log.info("DevAgent._confirm: responder failed (%s) — DENY", exc)
+        try:
+            grant = agent._approval_authority.consume_response(
+                request, approved_digests=(digest,)
+            )
+        except Exception as exc:
+            log.info("DevAgent._confirm: authority failed (%s) — DENY", exc)
+            return False
+        if grant is None:
+            return False
+        return agent._approval_authority.claim_grant(grant, digest)
 
 
 

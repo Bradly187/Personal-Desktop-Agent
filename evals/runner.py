@@ -687,20 +687,9 @@ def run_sandbox_suite(cases: list, build_dev_agent, *, timeout_s: float = 120.0)
     import subprocess
 
     async def _run_all():
-        dev = build_dev_agent()
-
-        async def _auto_approve(goal: str, steps, **kwargs) -> str:
-            return "auto"
-        dev._approve_plan_upfront = _auto_approve   # type: ignore[attr-defined]
-
         results = []
         for case in cases:
             t0 = time.monotonic()
-            try:
-                dev._context.clear()
-            except Exception:
-                pass
-                
             with tempfile.TemporaryDirectory() as temp_dir:
                 if case.setup_script:
                     try:
@@ -721,10 +710,37 @@ def run_sandbox_suite(cases: list, build_dev_agent, *, timeout_s: float = 120.0)
                         results.append(score_sandbox(case, passed=False, error="setup timeout", latency_ms=lat))
                         continue
                         
+                dev = build_dev_agent(temp_dir)
+
+                async def _approve_exact_temp_actions(
+                    goal: str, steps, **kwargs
+                ) -> str:
+                    from core.approval_authority import ApprovalGrant
+                    from inference.executors.plan_executor import (
+                        _destructive_plan_digests,
+                    )
+
+                    digests = await _destructive_plan_digests(dev, goal, steps)
+                    dev._approval_grant = ApprovalGrant(
+                        request_id=f"sandbox-eval:{case.id}",
+                        trace_id=dev._active_trace_id,
+                        approved_digests=digests,
+                        expires_at=time.time() + timeout_s,
+                    )
+                    return "approved"
+
+                dev._approve_plan_upfront = _approve_exact_temp_actions
                 dev.set_repo_root(temp_dir)
-                
+
                 try:
-                    res = await asyncio.wait_for(dev.plan_and_run(case.goal), timeout_s)
+                    from inference.sandbox import WorkTrust
+                    res = await asyncio.wait_for(
+                        dev.plan_and_run(
+                            case.goal,
+                            work_trust=WorkTrust.AUTONOMOUS_OR_UNTRUSTED,
+                        ),
+                        timeout_s,
+                    )
                 except Exception as exc:
                     lat = (time.monotonic() - t0) * 1000
                     results.append(score_sandbox(case, passed=False, error=f"agent exception: {type(exc).__name__}: {exc}", latency_ms=lat))

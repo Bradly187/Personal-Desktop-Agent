@@ -1,10 +1,24 @@
 import asyncio
 import logging
 import os
+import re
+import secrets
 import time
-from pathlib import Path
 from typing import Optional
 
+from core.action_lifecycle import (
+    ActionIdentity, ActionOutcome, ActionStatus, RegistryFullError,
+)
+from core.approval_authority import (
+    ApprovalResponse, plan_digest, sha256_digest, step_action_digest,
+)
+from inference.executors.skill_executor import prepare_skill_action, skill_action_digest
+from inference.sandbox import (
+    WorkTrust,
+    combine_work_trust,
+    work_trust_from_source,
+)
+from inference.step_executor import prepare_file_candidate
 from core.approval_keywords import classify_confirmation
 from core.events import (
     TOPIC_PLAN_GENERATED, TOPIC_DAG_APPROVAL,
@@ -24,6 +38,16 @@ from inference.plan_parser import (
 
 
 log = logging.getLogger(__name__)
+
+
+def _taint_from_context(agent, context: object) -> None:
+    """Monotonically mark plan work derived from non-empty context as untrusted."""
+    if not context:
+        return
+    agent._active_work_trust = combine_work_trust(
+        agent._active_work_trust,
+        WorkTrust.AUTONOMOUS_OR_UNTRUSTED,
+    )
 
 
 async def _acquire_plan_steps(agent, goal, plan_result, extra_ctx):
@@ -82,7 +106,8 @@ async def _acquire_plan_steps(agent, goal, plan_result, extra_ctx):
 
 async def plan_and_run(
     agent, goal: str, trace_id: str = "", seed_context: str = "",
-    extra_context: str = "",
+    extra_context: str = "", *,
+    work_trust: WorkTrust | None = None,
 ) -> AgentResult:
     """Decompose a complex goal into steps and execute them sequentially.
 
@@ -100,8 +125,27 @@ async def plan_and_run(
     other context. Empty → byte-identical to today.
     """
     async with agent._plan_lock:
-        return await agent._plan_and_run_locked( 
-            goal, trace_id, seed_context, extra_context)
+        try:
+            candidate_trust = work_trust
+            if candidate_trust is None:
+                candidate_trust = getattr(
+                    agent,
+                    "_next_work_trust",
+                    WorkTrust.AUTONOMOUS_OR_UNTRUSTED,
+                )
+            agent._next_work_trust = WorkTrust.AUTONOMOUS_OR_UNTRUSTED
+            try:
+                agent._active_work_trust = WorkTrust(candidate_trust)
+            except (TypeError, ValueError):
+                agent._active_work_trust = WorkTrust.AUTONOMOUS_OR_UNTRUSTED
+            return await agent._plan_and_run_locked(
+                goal, trace_id, seed_context, extra_context
+            )
+        finally:
+            # External task cancellation can arrive at any await after upfront
+            # approval. Always revoke any unconsumed cursor before releasing the
+            # per-plan lock; normal paths already reset and this is idempotent.
+            _reset_plan_state(agent)
 
 async def _plan_and_run_locked(
     agent, goal: str, cmd_trace_id: str = "", seed_context: str = "",
@@ -124,21 +168,29 @@ async def _plan_and_run_locked(
     _trace_tok = _tracer.set_current(trace_id)
     _tracer.record_span("plan", trace_id=trace_id, goal=goal[:80])
 
+    # Uploaded/extracted turn context can materially shape the initial plan.
+    # Approval does not erase that provenance, so terminal work remains tainted.
+    _taint_from_context(agent, turn_context)
+
     # Step 1: Generate plan — inject RAG context + git/IDE context
     extra_ctx = agent._format_context()
+    _taint_from_context(agent, extra_ctx)
     # Make registered skills available to the planner — data-driven, no
     # per-feature prompt edit. describe_for_prompt() is "" when no skills load.
     if agent._skill_registry is not None:
         skills_desc = agent._skill_registry.describe_for_prompt()
         if skills_desc:
+            _taint_from_context(agent, skills_desc)
             extra_ctx = f"{skills_desc}\n\n{extra_ctx}" if extra_ctx else skills_desc
     rag = await agent._rag_context(goal, n=4)
     if rag:
+        _taint_from_context(agent, rag)
         extra_ctx = f"{rag}\n\n{extra_ctx}" if extra_ctx else rag
 
     # Git context injection (item #8): gives LLM branch/diff awareness
     git_ctx = await agent._git_context()
     if git_ctx:
+        _taint_from_context(agent, git_ctx)
         extra_ctx = f"{git_ctx}\n\n{extra_ctx}" if extra_ctx else git_ctx
 
     # Live repo-context (Gap A): stable workspace facts (AGENTS.md/CLAUDE.md
@@ -147,6 +199,7 @@ async def _plan_and_run_locked(
     # R4.4). The dynamic working-tree diff stays in _git_context above (R3.3).
     workspace = agent._workspace_context()
     if workspace:
+        _taint_from_context(agent, workspace)
         extra_ctx = f"{workspace}\n\n{extra_ctx}" if extra_ctx else workspace
 
     # Resume working-memory (Gap C): a caller-supplied seed block describing what
@@ -161,6 +214,7 @@ async def _plan_and_run_locked(
     if not seed_context:
         seed_context = await agent._session_seed_context(goal)
     if seed_context:
+        _taint_from_context(agent, seed_context)
         extra_ctx = f"{seed_context}\n\n{extra_ctx}" if extra_ctx else seed_context
 
     # Per-turn context (specs/chat-context-attachments R2.4): extracted file
@@ -249,6 +303,12 @@ async def _plan_and_run_locked(
         except Exception:
             pass
 
+    # Stable plan ordinals are part of each destructive action digest.  Runtime
+    # execution preserves these for the ordinary plan; replans get their own
+    # identities when admitted into the remaining queue.
+    for ordinal, planned_step in enumerate(steps[: agent.MAX_STEPS], 1):
+        planned_step.step_num = ordinal
+
     # Upfront plan approval gate: speak summary → voice yes/no.
     # "denied" ABORTS the plan — an explicit "no" (or fail-safe DENY on a
     # destructive plan) must stop every step, not just the three git verbs.
@@ -272,10 +332,15 @@ async def _plan_and_run_locked(
             error="Plan rejected by user",
             total_latency_ms=(time.monotonic() - t0) * 1000,
         )
-    agent._plan_authorized = verdict == "approved"
+    # Compatibility fields remain observable in Phase 5, but only the typed
+    # grant can authorize execution.  A mocked/legacy string verdict without a
+    # grant therefore cannot silently become blanket authority.
+    agent._plan_authorized = (
+        verdict == "approved" and agent._approval_grant is not None
+    )
     agent._approved_verbs = frozenset(
         s.action.upper() for s in steps[: agent.MAX_STEPS]
-    )
+    ) if agent._plan_authorized else frozenset()
     agent._cancel_event.clear()
     agent._current_goal = goal
     agent._total_steps = min(len(steps), agent.MAX_STEPS)
@@ -309,6 +374,7 @@ async def _plan_and_run_locked(
     replans = 0
     cancelled = False
     halted_reason: Optional[str] = None
+    interrupted_unknown = False
     compensated = False   # ensure rollback runs exactly once per terminal path
 
     # Execution strategy:
@@ -327,28 +393,39 @@ async def _plan_and_run_locked(
         # has the failed step's dependents already pruned, so we never run a
         # step whose precondition failed.
         if dag_failed_step is not None and not cancelled:
-            recovered = False
-            if replans < agent.MAX_REPLANS and not agent._cancel_event.is_set():
-                replans += 1
-                new_remaining = await _try_replan(agent, goal, executed, remaining)
-                if new_remaining is not None:
-                    remaining = new_remaining
-                    agent._total_steps = len(executed) + len(remaining)
-                    recovered = True
-                    log.info("DevAgent: replanned after DAG failure %s — "
-                             "%d new step(s) (replan %d/%d)",
-                             dag_failed_step.action, len(remaining),
-                             replans, agent.MAX_REPLANS)
-            if not recovered:
+            if dag_failed_step.lifecycle_status is ActionStatus.OUTCOME_UNKNOWN:
+                interrupted_unknown = True
                 halted_reason = (
-                    f"halted after failed {dag_failed_step.action} (no recovery plan)"
+                    f"interrupted: {dag_failed_step.action} outcome remains unknown "
+                    f"(action_id={dag_failed_step.action_id})"
                 )
                 log.warning("DevAgent: %s", halted_reason)
-                await agent._halt_and_compensate(
-                    run_id, goal, replans, dag_failed_step.action
-                )
-                compensated = True
+                # Never compensate or replan while the original destructive
+                # worker may still commit its side effect.
                 remaining = []
+            else:
+                recovered = False
+                if replans < agent.MAX_REPLANS and not agent._cancel_event.is_set():
+                    replans += 1
+                    new_remaining = await _try_replan(agent, goal, executed, remaining)
+                    if new_remaining is not None:
+                        remaining = new_remaining
+                        agent._total_steps = len(executed) + len(remaining)
+                        recovered = True
+                        log.info("DevAgent: replanned after DAG failure %s — "
+                                 "%d new step(s) (replan %d/%d)",
+                                 dag_failed_step.action, len(remaining),
+                                 replans, agent.MAX_REPLANS)
+                if not recovered:
+                    halted_reason = (
+                        f"halted after failed {dag_failed_step.action} (no recovery plan)"
+                    )
+                    log.warning("DevAgent: %s", halted_reason)
+                    await agent._halt_and_compensate(
+                        run_id, goal, replans, dag_failed_step.action
+                    )
+                    compensated = True
+                    remaining = []
     else:
         await _gather_readonly_prefix(agent, remaining, executed, run_id)
 
@@ -370,6 +447,8 @@ async def _plan_and_run_locked(
 
         step = remaining.pop(0)
         agent._current_step = len(executed) + 1
+        step.run_id = run_id
+        step.step_num = agent._current_step
         agent._total_steps = len(executed) + 1 + len(remaining)
         log.info("DevAgent: step %d  action=%s  args=%r",
                  agent._current_step, step.action, step.args[:60])
@@ -382,7 +461,19 @@ async def _plan_and_run_locked(
         if ok:
             continue
 
-        # Step failed — try a bounded recovery replan; otherwise halt.
+        if step.lifecycle_status is ActionStatus.OUTCOME_UNKNOWN:
+            interrupted_unknown = True
+            halted_reason = (
+                f"interrupted: {step.action} outcome remains unknown "
+                f"(action_id={step.action_id})"
+            )
+            log.warning("DevAgent: %s", halted_reason)
+            # No retry, recovery replan, or saga compensation can safely run
+            # while the original destructive worker remains unresolved.
+            remaining = []
+            break
+
+        # Proven failure — try a bounded recovery replan; otherwise halt.
         if replans < agent.MAX_REPLANS and not agent._cancel_event.is_set():
             replans += 1
             new_steps = await _try_replan(agent, goal, executed, remaining)
@@ -415,12 +506,23 @@ async def _plan_and_run_locked(
         await agent._run_compensations(run_id, triggered_by="user_cancel")
         compensated = True
 
-    # Step 3: Reflect — summarise outcomes for the user.
-    reflect_text = await agent._reflect(goal, executed, plan_result.model)
+    # Step 3: unknown outcomes get a fixed quiet message; asking the planner to
+    # improvise a completion summary could imply success or suggest a retry.
+    if interrupted_unknown:
+        reflect_text = (
+            "The last action may still be finishing. I stopped the remaining "
+            "destructive work and preserved its action ID for reconciliation."
+        )
+    else:
+        reflect_text = await agent._reflect(goal, executed, plan_result.model)
 
     agent._push_context(
-        f"Completed plan: {goal}\n"
-        + "\n".join(f"  {s.action} → {'ok' if s.success else 'failed'}" for s in executed)
+        f"{'Interrupted/unknown' if interrupted_unknown else 'Completed'} plan: {goal}\n"
+        + "\n".join(
+            f"  {step.action} → "
+            f"{step.lifecycle_status.value if step.lifecycle_status else ('ok' if step.success else 'failed')}"
+            for step in executed
+        )
     )
 
     succeeded = (not cancelled) and (halted_reason is None)
@@ -431,14 +533,22 @@ async def _plan_and_run_locked(
         steps=executed,
         response_text=reflect_text or plan_result.text,
         success=succeeded,
+        error=halted_reason if interrupted_unknown else None,
         total_latency_ms=(time.monotonic() - t0) * 1000,
     )
     agent._results_log.append(result)
-    status = "cancelled" if cancelled else ("completed" if succeeded else "failed")
+    status = (
+        "interrupted" if interrupted_unknown
+        else "cancelled" if cancelled
+        else "completed" if succeeded
+        else "failed"
+    )
     await agent._finalize_run(run_id, result, status)
 
-    # Speak completion summary and clean up goal-session state
-    await agent._speak_plan_completion(result, cancelled)
+    # Unknown work stays quiet and resumable; no completion speech or automatic
+    # compensating activity races the retained worker.
+    if not interrupted_unknown:
+        await agent._speak_plan_completion(result, cancelled)
     _reset_plan_state(agent)
 
     _tracer.record_span("plan_done", trace_id=trace_id,
@@ -447,40 +557,97 @@ async def _plan_and_run_locked(
     return result
 
 async def _run_step_with_retry(agent, step: AgentStep) -> bool:
-    """Execute one step, retrying once for retryable (read-only) verbs.
-
-    Records result/success/latency on `step` and returns its success bool.
-    Destructive verbs are attempted exactly once (no retry).
-    """
-    attempts = 2 if step.action.upper() in agent._RETRYABLE_VERBS else 1
+    """Execute one step with honest unknown handling and read-only retry only."""
+    action = step.action.upper()
+    retryable = action in agent._RETRYABLE_VERBS
+    attempts = 2 if retryable else 1
     for attempt in range(attempts):
         step_t0 = time.monotonic()
         try:
-            # Wall-clock backstop: a step with no internal timeout (vision,
-            # stalled I/O) can't hold the dev permit until the 300s plan
-            # ceiling — it fails here and the loop replans (CancelledError
-            # from a real plan cancel is BaseException and propagates).
-            step.result = await asyncio.wait_for(
-                agent._execute_step(step), timeout=agent.STEP_TIMEOUT_S
+            if retryable:
+                # Read-only work may be cancelled at the caller boundary and
+                # retried because no externally visible effect is possible.
+                step.result = await asyncio.wait_for(
+                    agent._execute_step(step), timeout=agent.STEP_TIMEOUT_S
+                )
+                step.lifecycle_status = ActionStatus.COMPLETED
+                step.success = True
+                step.latency_ms = (time.monotonic() - step_t0) * 1000
+                return True
+
+            if not step.action_id:
+                step.action_id = secrets.token_urlsafe(32)
+            identity = ActionIdentity(
+                action_id=step.action_id,
+                action=action,
+                trace_id=agent._active_trace_id,
+                run_id=step.run_id,
+                step_num=step.step_num,
             )
-            step.success = True
+            if action in agent._COMMAND_DELEGATED_VERBS:
+                delegated = await agent._execute_step(step)
+                outcome = (
+                    delegated
+                    if isinstance(delegated, ActionOutcome)
+                    else ActionOutcome(
+                        ActionStatus.COMPLETED,
+                        action,
+                        agent._active_trace_id,
+                        step.run_id,
+                        step.step_num,
+                        step.action_id,
+                        result=delegated,
+                    )
+                )
+            else:
+                outcome = await agent._action_registry.execute(
+                    identity,
+                    lambda: agent._execute_step(step),
+                    timeout_s=agent.STEP_TIMEOUT_S,
+                    destructive=True,
+                    reconciliation_grace_s=agent.RECONCILIATION_GRACE_S,
+                )
+            step.lifecycle_status = outcome.status
             step.latency_ms = (time.monotonic() - step_t0) * 1000
-            return True
+            if outcome.status is ActionStatus.COMPLETED:
+                step.result = str(outcome.result or "")
+                step.success = True
+                return True
+            step.result = outcome.error or outcome.status.value
+            if outcome.status is ActionStatus.OUTCOME_UNKNOWN:
+                step.result = f"{step.result} (action_id={step.action_id})"
+            step.success = None if outcome.status is ActionStatus.OUTCOME_UNKNOWN else False
+            if outcome.status is ActionStatus.OUTCOME_UNKNOWN:
+                log.warning(
+                    "DevAgent: step %s outcome unknown; destructive branch stopped (action_id=%s)",
+                    action, step.action_id,
+                )
+                return False
+            log.error("DevAgent: step %s failed: %s", action, step.result)
+        except RegistryFullError as exc:
+            # Capacity is checked before the work factory starts.
+            step.lifecycle_status = ActionStatus.FAILED
+            step.result = f"ERROR: action denied before execution: {exc}"
+            step.success = False
+            step.latency_ms = (time.monotonic() - step_t0) * 1000
+            return False
         except asyncio.TimeoutError:
+            step.lifecycle_status = ActionStatus.FAILED
             step.result = f"ERROR: step timed out after {agent.STEP_TIMEOUT_S}s"
             step.success = False
             step.latency_ms = (time.monotonic() - step_t0) * 1000
             log.error(
-                "DevAgent: step %s timed out after %ds (attempt %d/%d)",
-                step.action, agent.STEP_TIMEOUT_S, attempt + 1, attempts,
+                "DevAgent: read-only step %s timed out after %ss (attempt %d/%d)",
+                action, agent.STEP_TIMEOUT_S, attempt + 1, attempts,
             )
         except Exception as exc:
+            step.lifecycle_status = ActionStatus.FAILED
             step.result = f"ERROR: {exc}"
             step.success = False
             step.latency_ms = (time.monotonic() - step_t0) * 1000
             log.error(
                 "DevAgent: step %s failed (attempt %d/%d): %s",
-                step.action, attempt + 1, attempts, exc,
+                action, attempt + 1, attempts, exc,
             )
     return False
 
@@ -572,10 +739,9 @@ async def _run_dag_waves(
     """Execute a dependency-ordered plan in waves, fanning out independent steps.
 
     Each wave runs every step whose declared deps are already satisfied:
-    fan-out-safe steps (reads / WRITE_FILE / EXPLAIN) run CONCURRENTLY via the
-    scheduler's sub-agent pool; barrier steps (RUN_TERMINAL, git, UI, …) run
-    SOLO. Steps are 1-based by their original plan position (what `deps`
-    reference).
+    read-only fan-out-safe steps run CONCURRENTLY via the scheduler's sub-agent
+    pool; destructive steps and other barriers run SOLO. Destructive steps are
+    additionally held to their approved plan order.
 
     Stops on the first failure, on a dependency cycle / dep-on-failed-step
     (no ready steps), or on cancellation. On a failure it DROPS the failed
@@ -612,27 +778,32 @@ async def _run_dag_waves(
         safe = [i for i in ready if pending[i].action.upper() in agent._FANOUT_SAFE_VERBS]
         barriers = [i for i in ready if i not in safe]
 
-        # De-collide same-path WRITE_FILE/EDIT_FILE within the concurrent
-        # batch (#14). The planner's "distinct paths" independence claim is
-        # unverified; two concurrent writes to one path race (nondeterministic
-        # last-writer + racing saga snapshots). Keep the lowest-indexed writer
-        # per path in the fan-out; demote later same-path writers to serial
-        # barriers so they run one-at-a-time in plan order.
-        seen_write_paths: set[str] = set()
-        deduped_safe: list[int] = []
-        for i in sorted(safe):
-            s = pending[i]
-            if s.action.upper() in ("WRITE_FILE", "EDIT_FILE"):
-                p = os.path.normcase(os.path.normpath((s.args or "").strip()))
-                if p in seen_write_paths:
-                    barriers.append(i)
-                    continue
-                seen_write_paths.add(p)
-            deduped_safe.append(i)
-        safe = deduped_safe
+        # Destructive actions are claimed and executed in the exact approved
+        # sequence. Even if a later destructive node is dependency-ready, hold
+        # it until every earlier destructive node has completed.
+        first_destructive = next(
+            (i for i in sorted(pending)
+             if getattr(pending[i], "_approval_destructive", False)),
+            None,
+        )
+        if first_destructive is not None:
+            barriers = [
+                i for i in barriers
+                if not getattr(pending[i], "_approval_destructive", False)
+                or i == first_destructive
+            ]
 
-        # Live DAG: every step in this concurrent batch lights up together.
+        if not safe and not barriers:
+            log.warning(
+                "DevAgent[dag]: later destructive step ready before approved order; "
+                "deferring remaining steps to sequential execution"
+            )
+            break
+
+        # Bind durable identity before any task in the wave can start.
         for i in safe:
+            pending[i].run_id = run_id
+            pending[i].step_num = agent._step_seq.get(id(pending[i]), i)
             await agent._emit_step_started(pending[i])
         # Fan-out-safe ready steps run concurrently (or inline if just one).
         if len(safe) >= 2 and agent._scheduler is not None:
@@ -649,6 +820,10 @@ async def _run_dag_waves(
             await agent._persist_step(run_id, len(executed), step)
             if ok is True:
                 completed.add(idx)
+            elif step.lifecycle_status is ActionStatus.OUTCOME_UNKNOWN:
+                # Unknown dominates a proven failure in the same concurrent
+                # wave: any live destructive worker forbids recovery activity.
+                failed_step, failed_idx = step, idx
             elif failed_step is None:
                 failed_step, failed_idx = step, idx
         if failed_step is not None:
@@ -659,6 +834,8 @@ async def _run_dag_waves(
             if agent._cancel_event.is_set():
                 cancelled = True
                 break
+            pending[idx].run_id = run_id
+            pending[idx].step_num = agent._step_seq.get(id(pending[idx]), idx)
             await agent._emit_step_started(pending[idx])
             ok = await agent._run_step_with_retry( pending[idx])
             step = pending.pop(idx)
@@ -824,17 +1001,39 @@ async def _try_replan(
     real_steps = [s for s in new_steps if s.action != "EXPLAIN"]
     if not real_steps:
         return None
-    injected = {
-        s.action.upper() for s in new_steps
-    } & agent._DESTRUCTIVE_VERBS - agent._approved_verbs
-    if injected and agent._plan_authorized:
-        log.warning(
-            "DevAgent: replan injected unapproved destructive verb(s) %s — "
-            "revoking blanket plan authorization", sorted(injected),
-        )
-        agent._plan_authorized = False
+    # Verb-level blanket revocation is intentionally gone.  StepExecutor
+    # recomputes the exact action digest after canonicalization and reuses the
+    # whole-plan grant only on exact membership.  Changed args/path/body,
+    # identity, dependencies, or a new destructive step therefore receives a
+    # per-operation request even when its verb is unchanged.
     budget = max(0, agent.MAX_STEPS - len(executed))
     return new_steps[:budget]
+
+async def _reconcile_interrupted_unknowns(agent, run_id: int) -> tuple[bool, list[str]]:
+    """Return (blocked, terminal evidence) for persisted unknown action IDs."""
+    db = agent._db()
+    if not db or not getattr(db, "available", False):
+        return False, []
+    steps = await db.runs.get_steps_for_run(run_id)
+    unknown_ids: list[str] = []
+    for step in steps:
+        match = re.search(r"action_id=([^\s)]+)", str(step.get("result") or ""))
+        if match:
+            unknown_ids.append(match.group(1))
+    if not unknown_ids:
+        return False, []
+
+    observations = {item.action_id: item for item in await agent._action_registry.snapshot()}
+    summaries: list[str] = []
+    for action_id in unknown_ids:
+        outcome = observations.get(action_id)
+        if outcome is None or outcome.status is ActionStatus.OUTCOME_UNKNOWN:
+            return True, []
+        summaries.append(
+            f"action_id={action_id} {outcome.action} reconciled {outcome.status.value}"
+        )
+    return False, summaries
+
 
 async def resume_pending_plan(agent) -> Optional[dict]:
     """Offer to resume the most recent interrupted plan, gated on voice confirm.
@@ -853,7 +1052,26 @@ async def resume_pending_plan(agent) -> Optional[dict]:
         return None
     run = runs[0]
     goal = run.get("goal", "")
-    if not await agent._confirm_destructive_op(f"Resume the interrupted task: {goal[:60]}?"):
+    run_id = run.get("id")
+    blocked_unknown = False
+    reconciled: list[str] = []
+    if run_id is not None:
+        blocked_unknown, reconciled = await _reconcile_interrupted_unknowns(
+            agent, int(run_id)
+        )
+    if blocked_unknown:
+        log.warning(
+            "DevAgent.resume_pending_plan: run %s still has unresolved action work; "
+            "resume and compensation remain blocked",
+            run_id,
+        )
+        return None
+    if not await agent._confirm_destructive_op(
+        f"Resume the interrupted task: {goal[:60]}?",
+        approval_action="RESUME_PLAN",
+        security_args={"run_id": run_id},
+        content=goal,
+    ):
         log.info("DevAgent.resume_pending_plan: user declined resume of run %s", run.get("id"))
         # Declining a resume rolls back the crashed run's completed side
         # effects — the user chose not to finish it, so partial destructive
@@ -868,7 +1086,14 @@ async def resume_pending_plan(agent) -> Optional[dict]:
     # recovers instead of restarting blind. Flag-gated (DA_RESUME_MEMORY) and
     # degrades to an empty seed (today's behavior) on any failure (R2, R3.2).
     seed = await _resume_seed_context(agent, run.get("id"), goal, run=run)
-    await agent.plan_and_run( goal, seed_context=seed)
+    if reconciled:
+        evidence = "Reconciled prior action outcomes:\n" + "\n".join(reconciled)
+        seed = f"{evidence}\n\n{seed}" if seed else evidence
+    await agent.plan_and_run(
+        goal,
+        seed_context=seed,
+        work_trust=WorkTrust.TRUSTED_MANUAL,
+    )
     return run
 
 async def _resume_seed_context(agent, run_id, goal: str, run: dict = None) -> str:
@@ -951,7 +1176,10 @@ async def drain_goal_queue(agent, max_goals: int = 0) -> int:
                 })
                 _g_status, _g_ok = "failed", False
                 try:
-                    result = await agent.plan_and_run( goal["goal"])
+                    agent._next_work_trust = work_trust_from_source(
+                        goal.get("source_trigger")
+                    )
+                    result = await agent.plan_and_run(goal["goal"])
                     _g_ok = bool(result.success)
                     _g_status = "done" if _g_ok else "failed"
                     await db.goals.complete_goal(gid, _g_status, error=result.error)
@@ -971,18 +1199,58 @@ async def drain_goal_queue(agent, max_goals: int = 0) -> int:
             log.info("DevAgent.drain_goal_queue: processed %d goal(s)", processed)
         return processed
 
-async def _approve_plan_upfront(agent, goal: str, steps: list[AgentStep], assumptions: list[str] = None) -> str:
-    """Speak plan summary, capture voice yes/no, write GoalSession on approval.
+async def _destructive_plan_digests(
+    agent, goal: str, steps: list[AgentStep]
+) -> tuple[str, ...]:
+    """Resolve and digest each exact destructive action in approved plan order."""
+    digests: list[str] = []
+    trace_id = agent._active_trace_id or ""
+    for ordinal, step in enumerate(steps[: agent.MAX_STEPS], 1):
+        step.step_num = step.step_num or ordinal
+        action = step.action.upper()
+        step._approval_destructive = False
 
-    Returns a verdict string consumed by plan_and_run:
-      - "approved" — explicit spoken yes; all steps (incl. destructive) run
-        without per-op confirmation.
-      - "denied"   — explicit spoken no, or fail-safe DENY on a destructive
-        plan (silence / ambiguity / hardware failure). The plan must ABORT.
-      - "auto"     — read-only plan with no clear consent (hardware failure /
-        silence): runs for convenience, but WITHOUT blanket authorization,
-        so any destructive step a replan later injects still confirms per-op.
-    """
+        if action in ("SKILL_CALL", "SKILL_QUERY"):
+            material = await asyncio.to_thread(prepare_skill_action, agent, step)
+            if not material.is_send:
+                continue
+            if not material.skill_id or not material.tool:
+                raise ValueError("destructive skill step is missing skill or tool")
+            step._approval_destructive = True
+            digests.append(skill_action_digest(
+                material, step, trace_id=trace_id, goal=goal
+            ))
+            continue
+
+        if action not in agent._DESTRUCTIVE_VERBS:
+            continue
+        step._approval_destructive = True
+        canonical_path: str | None = None
+        canonical_cwd: str | None = None
+        content: str | None = None
+        if action in ("WRITE_FILE", "EDIT_FILE"):
+            canonical_path, content = await prepare_file_candidate(agent, step)
+        elif action in ("RUN_TERMINAL", "GIT_COMMIT", "GIT_CHECKOUT", "GITHUB_PR"):
+            decision = await asyncio.to_thread(
+                agent._execution_scope.authorize_cwd, None
+            )
+            if not decision.allowed or decision.canonical_path is None:
+                raise PermissionError(decision.reason or f"{action} cwd denied")
+            canonical_cwd = str(decision.canonical_path)
+        digests.append(step_action_digest(
+            step,
+            trace_id=trace_id,
+            goal=goal,
+            canonical_path=canonical_path,
+            canonical_cwd=canonical_cwd,
+            content=content,
+            approval_context="plan",
+        ))
+    return tuple(digests)
+
+
+async def _approve_plan_upfront(agent, goal: str, steps: list[AgentStep], assumptions: list[str] = None) -> str:
+    """Collect one exact whole-plan response while preserving fail-safe denial."""
     from core.goal_session import GoalSessionStore
 
     verbs = [s.action for s in steps[: agent.MAX_STEPS]]
@@ -1026,19 +1294,52 @@ async def _approve_plan_upfront(agent, goal: str, steps: list[AgentStep], assump
 
     log.info("DevAgent: requesting plan approval — %s", message)
 
-    plan_is_destructive = any(
-        s.action.upper() in agent._DESTRUCTIVE_VERBS for s in steps[: agent.MAX_STEPS]
-    )
+    try:
+        plan_step_digests = await _destructive_plan_digests(agent, goal, steps)
+        plan_is_destructive = bool(plan_step_digests)
+        if plan_is_destructive:
+            request_digest = plan_digest(
+                plan_step_digests,
+                goal=goal,
+                trace_id=agent._active_trace_id or "",
+            )
+        else:
+            # Read-only consent is correlated too, but this synthetic digest is
+            # never retained as execution authority.
+            request_digest = sha256_digest({
+                "version": 1,
+                "kind": "read_only_plan_consent",
+                "trace_id": agent._active_trace_id or "",
+                "goal": goal,
+                "steps": [
+                    {"n": s.step_num or i, "action": s.action, "args": s.args, "body": s.body}
+                    for i, s in enumerate(steps[: agent.MAX_STEPS], 1)
+                ],
+            })
+    except (OSError, PermissionError, TypeError, ValueError) as exc:
+        log.info("DevAgent._approve_plan_upfront: approval material invalid (%s) → DENY", exc)
+        return "denied"
 
-    # Live UI: surface an approval card in the chat (the spoken question +
-    # whether it's destructive). The actual yes/no still flows through the
-    # shared ~/.claude/approval signal files below — the chat just becomes
-    # another responder. No-op when no chat request is in flight.
-    # The proposed steps ride along so the chat renders a reviewable plan-
-    # preview card instead of a bare question (specs/chat-workbench-parity
-    # R5/R6) — additive payload; old clients ignore the extra keys.
+    try:
+        request = agent._approval_authority.create_request(
+            trace_id=agent._active_trace_id or "",
+            action_digest=request_digest,
+            description=message,
+        )
+        agent._approval_authority.open_response_window(request)
+    except Exception as exc:
+        if plan_is_destructive:
+            log.info("DevAgent._approve_plan_upfront: authority unavailable (%s) → DENY", exc)
+            return "denied"
+        log.info("DevAgent._approve_plan_upfront: read-only authority unavailable (%s) → auto-run", exc)
+        GoalSessionStore.create(goal=goal, domain="plan")
+        return "auto"
+
     await agent._publish_live(TOPIC_DAG_APPROVAL, {
-        "message": message, "destructive": plan_is_destructive,
+        "message": message,
+        "destructive": plan_is_destructive,
+        "request_id": request.request_id,
+        "action_digest": request.action_digest,
         "goal": goal[:200],
         "steps": [
             {"n": s.step_num or i, "action": s.action,
@@ -1047,101 +1348,138 @@ async def _approve_plan_upfront(agent, goal: str, steps: list[AgentStep], assump
         ],
     })
 
-    def _grant(verdict: str) -> str:
-        GoalSessionStore.create(goal=goal, domain="plan")
+    async def _close_remote_window() -> bool:
+        sealed = False
+        try:
+            await asyncio.to_thread(
+                agent._approval_authority.close_response_window, request
+            )
+            sealed = True
+        except Exception as exc:
+            log.info(
+                "DevAgent._approve_plan_upfront: could not seal responders (%s)",
+                exc,
+            )
+        await asyncio.to_thread(agent._approval_authority.close_pending_request, request)
+        await agent._publish_live("dag.approval_closed", {
+            "request_id": request.request_id,
+        })
+        return sealed
+
+    def _finish(verdict: str) -> str:
+        approved_digests = plan_step_digests if plan_is_destructive else (request.action_digest,)
+        plan_goal = goal if plan_is_destructive else None
+        try:
+            grant = agent._approval_authority.consume_response(
+                request, approved_digests=approved_digests, plan_goal=plan_goal
+            )
+        except Exception as exc:
+            log.info("DevAgent._approve_plan_upfront: authority failed (%s) → DENY", exc)
+            grant = None
+        if plan_is_destructive:
+            agent._approval_grant = grant
+            if verdict != "approved" or grant is None:
+                return "denied"
+        elif verdict == "approved" and grant is None:
+            return "denied"
+        if verdict in ("approved", "auto"):
+            GoalSessionStore.create(goal=goal, domain="plan")
         return verdict
 
     def _fallback(reason: str) -> str:
-        """No clear consent obtained (hardware failure / silence / ambiguity).
-
-        Read-only plans auto-run for convenience (but WITHOUT blanket
-        authorization — see "auto" in the docstring); destructive plans
-        fail-safe to DENY — never run side effects without an explicit yes.
-        """
         if plan_is_destructive:
-            log.info(
-                "DevAgent._approve_plan_upfront: %s + destructive plan → DENY", reason
-            )
-            return "denied"
-        log.info(
-            "DevAgent._approve_plan_upfront: %s + read-only plan → auto-run", reason
-        )
-        return _grant("auto")
+            log.info("DevAgent._approve_plan_upfront: %s + destructive plan → DENY", reason)
+            return _finish("denied")
+        log.info("DevAgent._approve_plan_upfront: %s + read-only plan → auto-run", reason)
+        return _finish("auto")
 
-    # Speak via TTS
+    async def _publish(decision: str) -> None:
+        response = ApprovalResponse(
+            request_id=request.request_id,
+            action_digest=request.action_digest,
+            decision="approve" if decision == "approve" else "deny",
+            responded_at=time.time(),
+        )
+        try:
+            await asyncio.to_thread(agent._approval_authority.write_response, response)
+        except Exception as exc:
+            log.info("DevAgent._approve_plan_upfront: response publication rejected (%s)", exc)
+
     try:
         from tts.polly_stream import get_client as _get_tts
         await asyncio.to_thread(_get_tts().speak_sync, message)
     except Exception as exc:
+        await _close_remote_window()
         return _fallback(f"TTS unavailable ({exc})")
 
-    # Wait for iPad approval signal (7 s window, same as approval_hook.py)
-    _APPROVAL_DIR = Path.home() / ".claude" / "approval"
-    _PENDING_FILE  = _APPROVAL_DIR / "pending"
-    _RESPONSE_FILE = _APPROVAL_DIR / "response"
-
-    _APPROVAL_DIR.mkdir(parents=True, exist_ok=True)
-    _RESPONSE_FILE.unlink(missing_ok=True)
-    _PENDING_FILE.write_text(str(time.monotonic()), encoding="utf-8")
-
-    transcript: Optional[str] = None
-    deadline = time.monotonic() + 7.0
+    remote_sealed = False
     try:
+        await asyncio.to_thread(agent._approval_authority.publish_pending_request, request)
+        deadline = time.monotonic() + 7.0
         while time.monotonic() < deadline:
-            if _RESPONSE_FILE.exists():
-                transcript = _RESPONSE_FILE.read_text(encoding="utf-8-sig").strip()
-                break
+            if agent._approval_authority.response_path(request.request_id).exists():
+                return _finish("approved")
             await asyncio.sleep(0.1)
+    except OSError as exc:
+        log.info("DevAgent._approve_plan_upfront: responder window failed (%s)", exc)
     finally:
-        _PENDING_FILE.unlink(missing_ok=True)
-        _RESPONSE_FILE.unlink(missing_ok=True)
+        remote_sealed = await _close_remote_window()
 
-    if transcript is None:
-        # Silence or bridge not running → fallback: 4 s PC mic recording
-        try:
-            import numpy as np
-            import sounddevice as sd
-            audio = await asyncio.to_thread(
-                lambda: sd.rec(int(4.0 * 16_000), samplerate=16_000,
-                               channels=1, dtype="float32").flatten()
+    # A responder that won the close boundary is fully published before the
+    # response window lock releases; consume it instead of starting fallback.
+    if agent._approval_authority.response_path(request.request_id).exists():
+        return _finish("approved")
+    if not remote_sealed:
+        return _fallback("responder window closure unverified")
+
+    try:
+        import numpy as np
+        import sounddevice as sd
+        audio = await asyncio.to_thread(
+            lambda: sd.rec(int(4.0 * 16_000), samplerate=16_000,
+                           channels=1, dtype="float32").flatten()
+        )
+        await asyncio.to_thread(sd.wait)
+        rms = float(np.sqrt(np.mean(audio ** 2)))
+        if rms < 0.005:
+            return _fallback("silence")
+        if agent._confirm_whisper is None:
+            from faster_whisper import WhisperModel
+            agent._confirm_whisper = await asyncio.to_thread(
+                WhisperModel, "tiny", device="cpu", compute_type="int8"
             )
-            await asyncio.to_thread(sd.wait)
-            rms = float(np.sqrt(np.mean(audio ** 2)))
-            if rms < 0.005:
-                return _fallback("silence")
-            if agent._confirm_whisper is None:
-                from faster_whisper import WhisperModel
-                agent._confirm_whisper = await asyncio.to_thread(
-                    WhisperModel, "tiny", device="cpu", compute_type="int8"
-                )
 
-            def _transcribe() -> str:
-                segs, _ = agent._confirm_whisper.transcribe(
-                    audio, language="en", beam_size=1, vad_filter=False
-                )
-                return " ".join(s.text for s in segs).lower().strip()
+        def _transcribe() -> str:
+            segs, _ = agent._confirm_whisper.transcribe(
+                audio, language="en", beam_size=1, vad_filter=False
+            )
+            return " ".join(s.text for s in segs).lower().strip()
 
-            transcript = await asyncio.to_thread(_transcribe)
-        except Exception as exc:
-            return _fallback(f"mic fallback failed ({exc})")
+        transcript = await asyncio.to_thread(_transcribe)
+    except Exception as exc:
+        return _fallback(f"mic fallback failed ({exc})")
 
-    # Shared confirmation vocabulary (core/approval_keywords). An explicit
-    # deny always blocks. An explicit yes grants. Anything else (ambiguous /
-    # unrecognised) defers to _fallback: auto-approve for read-only plans,
-    # fail-safe DENY for destructive ones.
     verdict = classify_confirmation(transcript)
     if verdict == "deny":
         log.info("DevAgent._approve_plan_upfront: REJECTED — %r", transcript)
-        return "denied"
+        await _publish("deny")
+        return _finish("denied")
     if verdict == "approve":
         log.info("DevAgent._approve_plan_upfront: approved — %r", transcript)
-        return _grant("approved")
+        await _publish("approve")
+        return _finish("approved")
     return _fallback(f"ambiguous reply {transcript!r}")
+
 
 def _reset_plan_state(agent) -> None:
     """Clean up goal-session and status fields after a plan run."""
     from core.goal_session import GoalSessionStore
     GoalSessionStore.cancel()
+    try:
+        agent._approval_authority.revoke_grant(agent._approval_grant)
+    except Exception:
+        pass
+    agent._approval_grant = None
     agent._plan_authorized = False
     agent._approved_verbs = frozenset()
     agent._escalated_this_run = False
@@ -1151,5 +1489,6 @@ def _reset_plan_state(agent) -> None:
     agent._current_step = 0
     agent._total_steps = 0
     agent._active_plan_model = ""
+    agent._active_work_trust = WorkTrust.AUTONOMOUS_OR_UNTRUSTED
     agent._critic_revise_counts = {}
 

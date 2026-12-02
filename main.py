@@ -396,7 +396,19 @@ class _ShutdownController:
 # Watchdog — periodic health checks for soak testing
 # ---------------------------------------------------------------------------
 
-async def _watchdog(fusion, whisper, session_id: int) -> None:
+def _watchdog_route_load(fusion, scheduler) -> tuple[int, int, int]:
+    """Return authoritative queued/running load plus degraded fallback tasks."""
+    fallback = len(getattr(fusion, "_route_tasks", set()))
+    if scheduler is None:
+        return 0, 0, fallback
+    try:
+        snapshot = scheduler.load_snapshot()
+        return snapshot.queued_total, snapshot.running_total, fallback
+    except Exception:
+        return 0, 0, fallback
+
+
+async def _watchdog(fusion, whisper, session_id: int, scheduler=None) -> None:
     """Log periodic health metrics every 60 s to make soak runs interpretable.
 
     Checks:
@@ -418,21 +430,28 @@ async def _watchdog(fusion, whisper, session_id: int) -> None:
         await asyncio.sleep(_WATCHDOG_PERIOD_S)
         _cycle += 1
 
-        # --- Tick rate ---
+        # --- Tick rate + authoritative route load ---
+        queued, running, fallback = _watchdog_route_load(fusion, scheduler)
         current_ticks = getattr(fusion, "_tick_count", 0)
         if _last_tick_count is not None:
             hz = (current_ticks - _last_tick_count) / _WATCHDOG_PERIOD_S
             if hz < 50.0:
                 log.warning("WATCHDOG: FusionEngine tick rate LOW: %.1f Hz (expected 60)", hz)
             else:
-                log.info("WATCHDOG: FusionEngine %.1f Hz  route_tasks_inflight=%d",
-                         hz, len(getattr(fusion, "_route_tasks", set())))
+                log.info(
+                    "WATCHDOG: FusionEngine %.1f Hz  scheduler_queued=%d "
+                    "scheduler_running=%d fallback_route_tasks=%d",
+                    hz, queued, running, fallback,
+                )
         _last_tick_count = current_ticks
 
-        # --- Route task queue depth ---
-        inflight = len(getattr(fusion, "_route_tasks", set()))
-        if inflight > 10:
-            log.warning("WATCHDOG: %d route tasks in-flight — possible coordinator stall", inflight)
+        total_route_load = queued + running + fallback
+        if total_route_load > 10:
+            log.warning(
+                "WATCHDOG: %d route tasks active (queued=%d running=%d fallback=%d) "
+                "— possible coordinator stall",
+                total_route_load, queued, running, fallback,
+            )
 
         # --- WhisperStream thread ---
         if whisper is not None:
@@ -741,15 +760,21 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
             log.warning("CloudPlanRouter wiring failed (%s) — planning stays local", _cpr_exc)
             dev_router = router
 
+        from core.execution_policy import ExecutionScope
+        from inference.sandbox import get_containment_policy
+        execution_scope = ExecutionScope()
+        containment_policy = get_containment_policy()
         coordinator = HybridCoordinator(
             local=local, config=cfg, trainer=trainer,
             agent_db=agent_db, session_id=session_id,
             content_filter=content_filter, audit_log=audit,
-            twin_state=twin_state,
+            twin_state=twin_state, execution_scope=execution_scope,
+            containment_policy=containment_policy,
         )
         dev_agent = DevAgent(
             router=dev_router, coordinator=coordinator, trainer=trainer,
-            agent_db=agent_db,
+            agent_db=agent_db, execution_scope=execution_scope,
+            containment_policy=containment_policy,
         )
         coordinator.set_dev_agent(dev_agent)
         # E4: drain any escalations the DB couldn't accept on a prior run (DB-down at
@@ -911,6 +936,7 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
         scheduler = AccessibilityScheduler()
         await scheduler.start()
         scheduler.set_metrics(m)        # queue-depth / dev-inflight visibility in /metrics
+        m.register_gauge_provider("containment", containment_policy.metrics)
         fusion.set_scheduler(scheduler)
         dev_agent.set_scheduler(scheduler)
 
@@ -1031,7 +1057,9 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
         except Exception as _cfg_exc:
             log.debug("Could not read ui_automation cache config: %s", _cfg_exc)
 
-        bridge = IPadBridge(port=args.port, host=args.host)
+        bridge = IPadBridge(
+            port=args.port, host=args.host, execution_scope=execution_scope
+        )
         bridge.set_fusion_engine(fusion)
         bridge.set_lidar(lidar)
         bridge.set_gesture_processor(gesture)
@@ -1072,13 +1100,16 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
             )
         profiler.add_drift_callback(_on_drift)
 
-        # A2UI: push an Approve/Deny surface to the iPad when the approval gate opens
-        # (parallel input to the voice gate; a tap writes the same response file).
-        # The callback fires from the WhisperStream audio thread → hop to the bridge
-        # loop with run_coroutine_threadsafe, mirroring _on_drift above.
-        def _on_approval_gate_open(description: str) -> None:
+        # A2UI: mirror the exact voice request on the iPad. The callback fires
+        # from the WhisperStream audio thread, so hop to the bridge loop.
+        def _on_approval_gate_open(request) -> None:
             from core import a2ui
-            surface = a2ui.approval_surface(description)
+            surface = a2ui.approval_surface(
+                request.description,
+                request_id=request.request_id,
+                action_digest=request.action_digest,
+                timeout_s=7.0,
+            )
             asyncio.run_coroutine_threadsafe(bridge.send_a2ui_surface(surface), _loop)
         whisper.on_approval_gate_open = _on_approval_gate_open
 
@@ -1205,6 +1236,22 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
         from core.proactive_scheduler import ProactiveScheduler
         from core.event_rule_engine import EventRuleEngine
         notifier = Notifier(bridge=bridge)
+        # Sandbox assessment runs in worker threads. Marshal one quiet,
+        # state-transition-only notice back onto the main loop without adding a
+        # new iPad protocol message type.
+        from core.async_utils import fire_and_log
+        _containment_loop = asyncio.get_running_loop()
+
+        def _containment_notice(title: str, body: str) -> None:
+            def _schedule() -> None:
+                fire_and_log(
+                    notifier.notify(title, body, speak=False, push=True),
+                    log,
+                    label="containment notice",
+                )
+            _containment_loop.call_soon_threadsafe(_schedule)
+
+        containment_policy.set_notice_sink(_containment_notice)
         # Flush store-and-forward notifications when an iPad (re)connects (E12).
         if bridge is not None:
             bridge.register_connect_handler(notifier.flush_pending)
@@ -1321,7 +1368,6 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
         # Durable goal backlog (gap D): drain any goals queued/requeued from a previous
         # session now that the full pipeline is wired. Fire-and-forget — each goal runs
         # through plan_and_run with its own approval gate + crash-recoverable ledger.
-        from core.async_utils import fire_and_log
         fire_and_log(dev_agent.drain_goal_queue(), log, label="startup_goal_drain")
 
         # Warm the command model so the FIRST real command doesn't pay the cold-load
@@ -1349,7 +1395,9 @@ async def _run_pipeline(args: argparse.Namespace) -> None:
         # --- Run bridge + fusion + watchdog + metric watcher concurrently ---
         bridge_task = asyncio.create_task(bridge.run(no_mdns=args.no_mdns))
         fusion_task = asyncio.create_task(fusion.run())
-        watchdog_task = asyncio.create_task(_watchdog(fusion, whisper, session_id))
+        watchdog_task = asyncio.create_task(
+            _watchdog(fusion, whisper, session_id, scheduler=scheduler)
+        )
         from monitoring.metric_watcher import MetricWatcher
         metric_watcher = MetricWatcher(event_bus=event_bus)
         metric_watcher_task = asyncio.create_task(metric_watcher.run())

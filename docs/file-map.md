@@ -36,7 +36,7 @@ Annotated map of every significant file in the pipeline. Loaded on-demand — no
 | `main.py` | Unified entry point; `--measure-vram`; `--viewer`/`--viewer-only`; startup status table; Ctrl-C shutdown |
 | `sensors/sensor_viewer.py` | tkinter desktop window (daemon thread); camera + LiDAR depth side-by-side; hand landmark overlay; freeze-frame; depth-at-cursor readout; always-on-top toggle |
 | `sensors/whisper_stream.py` | GPU-accelerated speech: Silero VAD + faster-whisper large-v3; emits `Command(source="voice")` to FusionEngine |
-| `storage/db.py` | Re-export facade only (D039) — `from storage.db import AgentDB` keeps working; add no definitions here |
+| `storage/db.py` | Re-export facade only (D040) — `from storage.db import AgentDB` keeps working; add no definitions here |
 | `storage/schema/agent.py` | **`agent.db` schema source of truth** (AGENTS.md #1): `AGENT_DB_SCHEMA`, `_AGENT_DB_SCHEMA_VERSION`, additive migrations, deferred indexes |
 | `storage/agent_db.py` | `AgentDB` (aiosqlite, all pipeline writes; `open()` applies schema + `_migrate()` gated by `PRAGMA user_version`); thin facade over `storage/repositories/*` (goal_queue, dev_escalations, gestures, voice, telemetry, …) |
 | `storage/analytics_db.py` | `AnalyticsDB` (DuckDB, 3 benchmark tables; DDL in `storage/schema/analytics.py`) |

@@ -31,7 +31,10 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from core.action_lifecycle import TrackedWorkRegistry
+from core.approval_authority import ApprovalAuthority, ApprovalGrant
 from core.domain_classifier import DomainClassifier
+from core.execution_policy import ExecutionScope
 from core.events import (
     TOPIC_DAG_STEP_STARTED, TOPIC_DAG_STEP_DONE,
     TOPIC_CHAT_TOKEN, TOPIC_DAG_WALKTHROUGH,
@@ -42,6 +45,12 @@ from inference.edit_format import (
 from inference.critic import Critic
 from inference.tester import Tester
 from inference.model_router import ModelRouter, RouterResult
+from inference.sandbox import (
+    ContainmentPolicy,
+    WorkTrust,
+    get_containment_policy,
+    work_trust_from_source,
+)
 
 if TYPE_CHECKING:
     from inference.codebase_indexer import CodebaseIndexer
@@ -140,6 +149,9 @@ class DevAgent:
     # 300s plan ceiling, starving every queued dev command. On timeout the step is
     # recorded as a failure and the loop replans instead of wedging.
     STEP_TIMEOUT_S = 180
+    RECONCILIATION_GRACE_S = 2.0
+    UNKNOWN_REGISTRY_LIMIT = 32
+    UNKNOWN_REGISTRY_TTL_S = 300.0
 
     # Tighter bound for skill (MCP stdio) calls specifically — the registry has no
     # internal timeout, so an unresponsive skill server would otherwise hang the
@@ -151,7 +163,7 @@ class DevAgent:
     # shell command could double-apply) — they go straight to replan-or-halt.
     _RETRYABLE_VERBS: frozenset[str] = frozenset({
         "READ_FILE", "GREP", "READ_SCREEN", "GIT_STATUS", "GIT_DIFF",
-        "FETCH_URL", "SEARCH_WEB", "EXPLAIN",
+        "FETCH_URL", "EXPLAIN",
     })
 
     # Verbs whose execution has side effects (writes files, runs shell, mutates
@@ -162,7 +174,14 @@ class DevAgent:
     # keep their convenient auto-approve-on-silence.
     _DESTRUCTIVE_VERBS: frozenset[str] = frozenset({
         "WRITE_FILE", "EDIT_FILE", "RUN_TERMINAL", "GIT_COMMIT", "GIT_CHECKOUT",
-        "GITHUB_PR",
+        "GITHUB_PR", "SKILL_CALL",
+    })
+
+    # Plan verbs delegated through CommandExecutor. That executor owns their
+    # timeout and late-result lifecycle, so PlanExecutor must not wrap them in a
+    # second registry entry with the same action_id.
+    _COMMAND_DELEGATED_VERBS: frozenset[str] = frozenset({
+        "CLICK", "OPEN", "HOTKEY", "SCROLL", "TYPE",
     })
 
     # Pure context-gathering verbs (gap #1 fan-out): read-only, no side effects,
@@ -175,14 +194,11 @@ class DevAgent:
         "SEARCH_PERSONAL",
     })
 
-    # Verbs safe to run CONCURRENTLY within one DAG wave (gap A). Reads (above)
-    # plus WRITE_FILE (distinct paths — independence is guaranteed by the absence
-    # of a declared dependency) and EXPLAIN (pure narration). Everything else —
-    # RUN_TERMINAL, GIT_COMMIT/CHECKOUT, GITHUB_PR, CLICK/OPEN/HOTKEY/TYPE/SCROLL,
-    # SEARCH_WEB(browser) — is a BARRIER: it has shared-resource / ordering side
-    # effects, so it runs SOLO even when its dependencies are satisfied.
+    # Verbs safe to run CONCURRENTLY within one DAG wave. Destructive verbs are
+    # deliberately excluded: ordered one-use approval claims must be resolved in
+    # approved plan order before any side effect begins.
     _FANOUT_SAFE_VERBS: frozenset[str] = _PARALLEL_VERBS | frozenset({
-        "WRITE_FILE", "EDIT_FILE", "EXPLAIN",
+        "EXPLAIN",
     })
 
     def __init__(
@@ -192,11 +208,23 @@ class DevAgent:
         trainer: Optional["ContinuousTrainer"] = None,
         session_context: Optional[list[str]] = None,
         agent_db: Optional["AgentDB"] = None,
+        execution_scope: ExecutionScope | None = None,
+        approval_authority: ApprovalAuthority | None = None,
+        containment_policy: ContainmentPolicy | None = None,
     ) -> None:
         self._router = router
         self._coordinator = coordinator
         self._trainer = trainer
         self._agent_db = agent_db
+        self._execution_scope = execution_scope or ExecutionScope()
+        self._approval_authority = approval_authority or ApprovalAuthority()
+        self._containment_policy = containment_policy or get_containment_policy()
+        self._active_work_trust = WorkTrust.AUTONOMOUS_OR_UNTRUSTED
+        self._next_work_trust = WorkTrust.AUTONOMOUS_OR_UNTRUSTED
+        self._action_registry = TrackedWorkRegistry(
+            limit=self.UNKNOWN_REGISTRY_LIMIT,
+            ttl_s=self.UNKNOWN_REGISTRY_TTL_S,
+        )
         self._classifier = DomainClassifier()
         self._context: list[str] = session_context or []
         self._results_log: list[AgentResult] = []  # kept for get_last_result()
@@ -212,7 +240,10 @@ class DevAgent:
         self._edit_applier = EditApplier()
 
         self._context_builder = ContextBuilder(agent=self, agent_db=self._agent_db, memory=self._memory, session_context=session_context)
-        self._saga_manager = SagaManager(agent=self, agent_db=self._agent_db)
+        self._saga_manager = SagaManager(
+            agent=self, agent_db=self._agent_db,
+            execution_scope=self._execution_scope,
+        )
 
         # Plan-contract auto-repair (specs/dev-agent-plan-contract). When the
         # planner drops steps (unknown verb) or returns nothing parseable,
@@ -267,7 +298,12 @@ class DevAgent:
         self._tester_enabled: bool = os.environ.get(
             "DA_TESTER", "1").strip().lower() in ("1", "true", "on", "yes")
         self._tester: Optional[Tester] = (
-            Tester(router, code_domain=os.environ.get("DA_TESTER_DOMAIN", "code"))
+            Tester(
+                router,
+                execution_scope=self._execution_scope,
+                containment_policy=self._containment_policy,
+                code_domain=os.environ.get("DA_TESTER_DOMAIN", "code"),
+            )
             if self._tester_enabled else None
         )
         # Optional flare/resource gate (R3.6): a callable -> bool; True == skip.
@@ -303,7 +339,10 @@ class DevAgent:
         # safe because _plan_lock serializes plans. "" → whole_file default.
         self._active_plan_model: str = ""
 
-        # Goal-level authorization state (reset after each plan)
+        # Goal-level authorization state (reset after each plan).  The typed
+        # grant is the sole execution authority; the bool/set remain status and
+        # Phase-5 caller compatibility only and must never authorize a step.
+        self._approval_grant: ApprovalGrant | None = None
         self._plan_authorized: bool = False
         self._approved_verbs: frozenset[str] = frozenset()
         self._escalated_this_run: bool = False  # halted plan landed in review queue
@@ -474,8 +513,14 @@ class DevAgent:
         self._repo_root = rp
         return True
 
-    async def handle(self, text: str, screenshot_b64: Optional[str] = None,
-                     trace_id: str = "", attachment_context: str = "") -> AgentResult:
+    async def handle(
+        self,
+        text: str,
+        screenshot_b64: Optional[str] = None,
+        trace_id: str = "",
+        attachment_context: str = "",
+        source: Optional[str] = None,
+    ) -> AgentResult:
         """Classify, route, and execute a user query.
 
         - COMMAND domain → passes through to HybridCoordinator (existing pipeline)
@@ -491,13 +536,19 @@ class DevAgent:
         """
         t0 = time.monotonic()
         self._active_trace_id = trace_id
+        request_trust = work_trust_from_source(source)
         domain = self._classifier.classify(text)
         log.info("DevAgent: domain=%s  text=%r", domain, text[:80])
 
         if domain == "command" and self._coordinator:
             # Pass through to the accessibility pipeline
             from core.command_executor import Command
-            cmd = Command(text=text, action="CLARIFY", source="voice", trace_id=trace_id)
+            cmd = Command(
+                text=text,
+                action="CLARIFY",
+                source=source or "voice",
+                trace_id=trace_id,
+            )
             result_dict = await self._coordinator.route(cmd)
             return AgentResult(
                 goal=text,
@@ -510,7 +561,7 @@ class DevAgent:
         if domain == "skill" and self._skill_registry is not None \
                 and self._skill_registry.match_intent(text):
             from inference.executors.skill_executor import handle_skill
-            return await handle_skill(self, text)
+            return await handle_skill(self, text, work_trust=request_trust)
 
         # Personal-document questions ("what did I write in my notes about …")
         # answer from the PersonalKB — never from model hallucination.
@@ -521,7 +572,11 @@ class DevAgent:
 
         if domain == "plan":
             return await self.plan_and_run(
-                text, trace_id=trace_id, extra_context=attachment_context)
+                text,
+                trace_id=trace_id,
+                extra_context=attachment_context,
+                work_trust=request_trust,
+            )
 
         if domain == "vision" and screenshot_b64 is None:
             # Auto-capture screen for vision queries
@@ -952,9 +1007,20 @@ class DevAgent:
         from inference.step_executor import execute_step
         return await execute_step(self, step)
 
-    async def _confirm_destructive_op(self, description: str, *, force: bool = False, card=None) -> bool:
+    async def _confirm_destructive_op(
+        self, description: str, *, force: bool = False, card=None,
+        step=None, canonical_path: str | None = None,
+        canonical_cwd: str | None = None, content=None,
+        approval_action: str | None = None, security_args=None,
+        exact_digest: str | None = None,
+    ) -> bool:
         from inference.step_executor import confirm_destructive_op
-        return await confirm_destructive_op(self, description, force=force, card=card)
+        return await confirm_destructive_op(
+            self, description, force=force, card=card, step=step,
+            canonical_path=canonical_path, canonical_cwd=canonical_cwd,
+            content=content, approval_action=approval_action,
+            security_args=security_args, exact_digest=exact_digest,
+        )
 
     def _apply_edit(self, path_str: str, body: str, edit_format: str | None = None) -> str:
         from inference.step_executor import apply_edit
@@ -995,6 +1061,7 @@ class DevAgent:
                 self._bridge.get_status() if self._bridge is not None else "not wired"
             ),
             "plan": self.get_plan_status(),
+            "containment": self._containment_policy.status(),
         }
 
     def get_last_result(self) -> Optional[AgentResult]:
@@ -1028,14 +1095,9 @@ class DevAgent:
     # Class-level aliases for static/class helpers moved to SagaManager and
     
     @staticmethod
-    def _run_terminal(cmd: str) -> str:
-        from inference.executors.terminal_executor import run_terminal
-        return run_terminal(cmd)
-        
-    @staticmethod
-    def _git_commit(message: str) -> str:
+    def _git_commit(message: str, *, cwd: str) -> str:
         from inference.executors.git_executor import git_commit
-        return git_commit(message)
+        return git_commit(message, cwd=cwd)
 
     @staticmethod
     async def _fetch_url(url: str) -> str:
