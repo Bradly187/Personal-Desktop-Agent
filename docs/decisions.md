@@ -9,6 +9,7 @@ See AGENTS.md Rule 12 for when and how to add entries.
 
 ## Index (newest first)
 
+- [D040 — 2026-12-01 — agent.db schema lives in storage/schema/agent.py; storage/db.py is a re-export facade](#d040)
 - [D039 — 2026-09-27 — Containment is command-effective and trust only downgrades](#d039)
 - [D038 — 2026-09-27 — Remote approval windows seal before local fallback](#d038)
 - [D037 — 2026-09-27 — Destructive approval claims are ordered, consuming, and serial](#d037)
@@ -38,7 +39,6 @@ See AGENTS.md Rule 12 for when and how to add entries.
 - [D012 — 2026-06-25 — Conversation mode wake/sleep uses anchored equality, not fuzzy match](#d012)
 - [D011 — 2026-06-24 — DA_TRAJECTORY_REDUCE held OFF despite passing gate](#d011)
 - [D010 — 2026-06-22 — Self-skilling rung 4 (autonomous authoring) explicitly forbidden](#d010)
-- [D009 — 2026-06-27 — DevAgent saga uses per-step compensation, not whole-tree git stash](#d009)
 
 *Index holds the 30 most recent. Older entries remain in full in the body below and their
 anchors still resolve — D008 (Tester failure is a safe-observation), D007 (Critic pre-disk review), D006 (whole-file edit default),
@@ -52,6 +52,11 @@ referenced from CLAUDE.md §Action Vocabulary.*
 
 ---
 
+### D040 — agent.db schema lives in storage/schema/agent.py; storage/db.py is a re-export facade {#d040}
+**Date:** 2026-12-01
+**Chose:** Finish the PR #164 storage split. The split modules (`storage/schema/agent.py`, `storage/schema/analytics.py`, `storage/agent_db.py`, `storage/analytics_db.py`) — byte-identical to the code in `db.py` but imported by nothing — become the live implementation. `storage/db.py` shrinks from 1,299 lines to a definitions-free facade that re-exports `AgentDB`, `AnalyticsDB`, and the schema constants, so ~70 `from storage.db import …` call sites are untouched. `storage/schema/agent.py` is the schema source of truth, matching AGENTS.md Rule 1 as already written.
+**Rejected:** (a) Delete the orphans and keep everything in `db.py` (the July audit's other option, and the IG-10 handoff note's plan) — leaves a 1,300-line mixed DDL + data-access module, and AGENTS.md Rule 1 plus the `changing-the-db-schema` skill would need to be repointed; (b) leave both copies — hand-synced duplicate DDL meant a migration added to the documented file was silently never applied (`user_version` would never advance), the July audit's finding #7; (c) rewrite every importer to the new modules — 70 files of churn for no behavior change; the facade costs nothing.
+**Ref:** `storage/db.py`, `storage/schema/agent.py`, `docs/audits/2026-07-12-architecture-antipatterns.md` (finding #7)
 ### D037 — Destructive approval claims are ordered, consuming, and serial {#d037}
 **Date:** 2026-09-27
 **Chose:** Bind file approvals to final resolved candidate bytes, bind skill sends to

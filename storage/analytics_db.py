@@ -9,6 +9,7 @@ try:
     _DUCKDB_AVAILABLE = True
 except ImportError:
     _DUCKDB_AVAILABLE = False
+    logging.getLogger(__name__).warning("duckdb not installed — AnalyticsDB disabled")
 
 from storage.schema.analytics import _ANALYTICS_SCHEMA
 

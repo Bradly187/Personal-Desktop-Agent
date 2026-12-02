@@ -35,8 +35,18 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (pinned)
+        # Pinned: unpinned `brew install xcodegen` moved 2.46.0 -> 2.48.0 between
+        # Oct 18 and Dec 2 2026, and 2.48.0 generates flat source paths
+        # (iPadApp/DesktopAgent/X.swift) for files in subfolders, failing every
+        # build with "Build input files cannot be found". Bump deliberately.
+        env:
+          XCODEGEN_VERSION: "2.46.0"
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip"             "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
 
       - name: Install signing certificate
         env:
@@ -243,8 +253,18 @@ jobs:
       - name: Select Xcode 26.4.1
         run: sudo xcode-select -s /Applications/Xcode_26.4.1.app/Contents/Developer
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (pinned)
+        # Pinned: unpinned `brew install xcodegen` moved 2.46.0 -> 2.48.0 between
+        # Oct 18 and Dec 2 2026, and 2.48.0 generates flat source paths
+        # (iPadApp/DesktopAgent/X.swift) for files in subfolders, failing every
+        # build with "Build input files cannot be found". Bump deliberately.
+        env:
+          XCODEGEN_VERSION: "2.46.0"
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip"             "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
 
       - name: Generate Xcode project
         run: |

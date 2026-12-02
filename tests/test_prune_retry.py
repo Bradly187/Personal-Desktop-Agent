@@ -22,7 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import storage.db as db
+import storage.agent_db as db  # AgentDB's implementation module (storage.db is a facade)
 from storage.db import AgentDB
 
 

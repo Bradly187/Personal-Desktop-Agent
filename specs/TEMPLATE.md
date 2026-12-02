@@ -66,7 +66,7 @@ agent reading cold knows exactly what each name binds to. Mirror the style of
 - **New `Command` fields (if any):** <field: type — purpose>
 - **Models / VRAM:** <model + GB; confirm `ResourceGovernor` eviction wiring per AGENTS.md #6>
 - **Persistence:** <`agent.db` table(s); a schema change requires a migration +
-  `PRAGMA user_version` bump — `storage/db.py` is the schema source of truth (AGENTS.md #1)>
+  `PRAGMA user_version` bump — `storage/schema/agent.py` is the schema source of truth (AGENTS.md #1)>
 - **Cross-platform (if it touches the bridge):** mirror the JSON payload in the
   Swift `WebSocketManager` (AGENTS.md #3).
 
