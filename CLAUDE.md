@@ -19,7 +19,7 @@ The user controls a Windows desktop through voice, hand gesture, iPad tilt, and 
 
 ## Current Status (2026-07-03)
 
-> **Schema:** `agent.db` at `PRAGMA user_version = 9`. Do not rely on table counts in this file — `storage/db.py` is the authoritative source per AGENTS.md #1.
+> **Schema:** `agent.db` at `PRAGMA user_version = 9`. Do not rely on table counts in this file — `storage/schema/agent.py` is the authoritative source per AGENTS.md #1 (`storage/db.py` is a re-export facade — D039).
 
 Phases 1–6 + Sprints A–C / 5–7 / G1–G5 / N–Q + cloud plan routing (PR #150) + chat attachments (PR #149) shipped and merged. Full dated history → [`docs/CHANGELOG.md`](docs/CHANGELOG.md). Day-by-day notes → `docs/daily/`.
 

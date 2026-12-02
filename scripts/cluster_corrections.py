@@ -25,7 +25,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from storage.db import AgentDB, _tokens, _jaccard
+from storage.db import AgentDB
+from storage.embeddings import _tokens, _jaccard
 
 
 async def _load_corrections(db_path: str, limit: int) -> list[dict]:

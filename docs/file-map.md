@@ -36,7 +36,10 @@ Annotated map of every significant file in the pipeline. Loaded on-demand — no
 | `main.py` | Unified entry point; `--measure-vram`; `--viewer`/`--viewer-only`; startup status table; Ctrl-C shutdown |
 | `sensors/sensor_viewer.py` | tkinter desktop window (daemon thread); camera + LiDAR depth side-by-side; hand landmark overlay; freeze-frame; depth-at-cursor readout; always-on-top toggle |
 | `sensors/whisper_stream.py` | GPU-accelerated speech: Silero VAD + faster-whisper large-v3; emits `Command(source="voice")` to FusionEngine |
-| `storage/db.py` | `AgentDB` (aiosqlite, all pipeline writes; versioned via `PRAGMA user_version`) + `AnalyticsDB` (DuckDB, 3 benchmark tables); MiniLM semantic retrieval; gesture velocity + voice + iPad log tables; **`goal_queue`** durable goal backlog (gap D — enqueue/claim/complete/requeue_stale, idempotency_key); **`dev_escalations`** human-review backlog (R-10 — insert/get_pending/count/resolve); per-domain inference stats + `adaptation_log.domain` (gap H) |
+| `storage/db.py` | Re-export facade only (D039) — `from storage.db import AgentDB` keeps working; add no definitions here |
+| `storage/schema/agent.py` | **`agent.db` schema source of truth** (AGENTS.md #1): `AGENT_DB_SCHEMA`, `_AGENT_DB_SCHEMA_VERSION`, additive migrations, deferred indexes |
+| `storage/agent_db.py` | `AgentDB` (aiosqlite, all pipeline writes; `open()` applies schema + `_migrate()` gated by `PRAGMA user_version`); thin facade over `storage/repositories/*` (goal_queue, dev_escalations, gestures, voice, telemetry, …) |
+| `storage/analytics_db.py` | `AnalyticsDB` (DuckDB, 3 benchmark tables; DDL in `storage/schema/analytics.py`) |
 | `tests/test_bridge_client.py` | Simulated iPad client; sends 8 test messages; verifies ack for each |
 | `tts/polly_stream.py` | Python TTS client — HTTP to Node.js sidecar; `speak_sync()` for threads, `speak()` async, `speak_stream()` for token-by-token; auto-starts sidecar; `get_client(backend=)` reads `tts_backend` and dispatches to kokoro/sapi/polly |
 | `tts/kokoro_tts.py` | **Default** local ONNX TTS backend (kokoro-onnx); `KokoroClient` mirrors `PollyStreamClient`; CPU by default, GPU via `_select_onnx_provider()` when `onnxruntime-gpu`+CUDA present; `_playback_lock` serialises streaming sentences; weights in `tts/` (gitignored), needs `espeak-ng` on PATH |

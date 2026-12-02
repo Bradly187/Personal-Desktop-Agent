@@ -27,8 +27,10 @@ existing database file on a user's machine must keep working after an upgrade.
 - Read-only queries — no schema change, skip this.
 
 ## Workflow
-1. **Read `storage/schema/agent.py`** — the `CREATE TABLE IF NOT EXISTS` block, `AgentDB.open()`,
-   `AgentDB._migrate()`, and the additive-migration list near `_AGENT_DB_SCHEMA_VERSION`.
+1. **Read `storage/schema/agent.py`** — the `CREATE TABLE IF NOT EXISTS` block and the
+   additive-migration list near `_AGENT_DB_SCHEMA_VERSION` — then `AgentDB.open()` /
+   `AgentDB._migrate()` in `storage/agent_db.py`, which apply them. (`storage/db.py` is only a
+   re-export facade; never add definitions there — D039.)
 2. **New table:** add a `CREATE TABLE IF NOT EXISTS` to the schema block. Idempotent
    create needs no version bump *only* if every reader tolerates its absence; otherwise
    treat it like a migration. (An over-cautious version bump is harmless.)

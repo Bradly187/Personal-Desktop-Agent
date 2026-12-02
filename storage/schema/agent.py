@@ -1,3 +1,12 @@
+"""agent.db schema — the single source of truth (AGENTS.md Rule 1).
+
+Holds the full CREATE TABLE block, ``_AGENT_DB_SCHEMA_VERSION`` (written to
+``PRAGMA user_version``), the ordered additive migrations, and indexes that must
+wait for those migrations. ``storage.agent_db.AgentDB.open()`` applies them;
+``storage.db`` re-exports these names for backward compatibility.
+
+Every table lives in ``AGENT_DB_SCHEMA`` — count it, don't trust a comment.
+"""
 
 AGENT_DB_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -813,18 +822,3 @@ _DEFERRED_INDEXES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_goalq_sched ON goal_queue(execute_at)",
     "CREATE INDEX IF NOT EXISTS idx_st_trace ON sensor_telemetry(trace_id)",
 )
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Scoring helpers (shared with ContinuousTrainer)
-# ---------------------------------------------------------------------------
-
-
-
-# ---------------------------------------------------------------------------
-# AgentDB — SQLite operational store
-# ---------------------------------------------------------------------------
-
