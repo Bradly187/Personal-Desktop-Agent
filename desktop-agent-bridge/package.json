@@ -52,6 +52,6 @@
     "typescript": "^5.3.0"
   },
   "dependencies": {
-    "ws": "^8.16.0"
+    "ws": "^8.23.0"
   }
 }
