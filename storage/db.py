@@ -13,6 +13,10 @@ the many existing ``from storage.db import AgentDB`` call sites keep working:
 
 Do not add definitions here. New code may import from the modules above directly.
 
+Tests: patch ``storage.agent_db`` (or ``storage.analytics_db``), not this module.
+AgentDB reads its globals from its own module, so ``monkeypatch.setattr(storage.db,
+...)`` only rebinds an alias here and silently has no effect.
+
 Usage:
     # Startup (main.py):
     agent_db = AgentDB()
