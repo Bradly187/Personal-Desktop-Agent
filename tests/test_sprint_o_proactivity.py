@@ -125,7 +125,8 @@ async def test_relay_carries_idempotency_key():
 # ---------------------------------------------------------------------------
 
 async def test_migrate_does_not_finalize_on_failure(tmp_path, monkeypatch):
-    import storage.db as dbmod
+    # Patch the module AgentDB reads its globals from (storage.db is a facade).
+    import storage.agent_db as dbmod
     # Inject a migration that targets a non-existent table → genuine failure.
     bad = dbmod._AGENT_DB_MIGRATIONS + (("no_such_table", "col", "TEXT"),)
     monkeypatch.setattr(dbmod, "_AGENT_DB_MIGRATIONS", bad)
@@ -143,7 +144,7 @@ async def test_migrate_does_not_finalize_on_failure(tmp_path, monkeypatch):
 
 
 async def test_migrate_finalizes_on_clean_run(db):
-    import storage.db as dbmod
+    import storage.agent_db as dbmod
     cur = await db._conn.execute("PRAGMA user_version")
     assert (await cur.fetchone())[0] == dbmod._AGENT_DB_SCHEMA_VERSION
 

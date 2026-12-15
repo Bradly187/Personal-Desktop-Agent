@@ -25,5 +25,5 @@ repo); to have Claude Code auto-load these too, symlink it locally:
 `ln -s ../.agents/skills .claude/skills` (or the Windows `mklink /D` equivalent). The
 `SKILL.md` format is identical across tools — only the discovery path differs.
 
-Each skill **references** the canonical source (e.g. `storage/db.py`, `evals/README.md`)
+Each skill **references** the canonical source (e.g. `storage/schema/agent.py`, `evals/README.md`)
 rather than duplicating it, so it can't drift out of sync with the code.

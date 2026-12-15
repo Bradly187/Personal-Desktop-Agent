@@ -266,7 +266,8 @@ class TestMigrationShim:
     @pytest.mark.asyncio
     async def test_genuine_ddl_error_is_logged_not_swallowed(self, caplog, monkeypatch):
         import logging
-        import storage.db as dbmod
+        # Patch the module AgentDB reads its globals from (storage.db is a facade).
+        import storage.agent_db as dbmod
         from storage.db import AgentDB
         # Inject a migration targeting a non-existent table — a real error that
         # must be logged (narrowed except), not silently passed.

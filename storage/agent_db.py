@@ -11,6 +11,7 @@ try:
     _AIOSQLITE_AVAILABLE = True
 except ImportError:
     _AIOSQLITE_AVAILABLE = False
+    logging.getLogger(__name__).warning("aiosqlite not installed — AgentDB disabled")
 
 from storage.repositories.commands_repo import CommandsRepo
 from storage.repositories.events_repo import EventsRepo
