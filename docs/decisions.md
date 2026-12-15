@@ -41,7 +41,7 @@ See AGENTS.md Rule 12 for when and how to add entries.
 - [D010 — 2026-06-22 — Self-skilling rung 4 (autonomous authoring) explicitly forbidden](#d010)
 
 *Index holds the 30 most recent. Older entries remain in full in the body below and their
-anchors still resolve — D008 (Tester failure is a safe-observation), D007 (Critic pre-disk review), D006 (whole-file edit default),
+anchors still resolve — D009 (per-step saga compensation), D008 (Tester failure is a safe-observation), D007 (Critic pre-disk review), D006 (whole-file edit default),
 D004 (L515 depth compensation), D003 (gemma4 general-domain slot), D002 (Bedrock-only
 cloud backend), and D001 (MOUSEDOWN/MOUSEUP synchronous) are still live; D001 is
 referenced from CLAUDE.md §Action Vocabulary.*
