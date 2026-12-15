@@ -52,11 +52,6 @@ referenced from CLAUDE.md §Action Vocabulary.*
 
 ---
 
-### D040 — agent.db schema lives in storage/schema/agent.py; storage/db.py is a re-export facade {#d040}
-**Date:** 2026-12-01
-**Chose:** Finish the PR #164 storage split. The split modules (`storage/schema/agent.py`, `storage/schema/analytics.py`, `storage/agent_db.py`, `storage/analytics_db.py`) — byte-identical to the code in `db.py` but imported by nothing — become the live implementation. `storage/db.py` shrinks from 1,299 lines to a definitions-free facade that re-exports `AgentDB`, `AnalyticsDB`, and the schema constants, so ~70 `from storage.db import …` call sites are untouched. `storage/schema/agent.py` is the schema source of truth, matching AGENTS.md Rule 1 as already written.
-**Rejected:** (a) Delete the orphans and keep everything in `db.py` (the July audit's other option, and the IG-10 handoff note's plan) — leaves a 1,300-line mixed DDL + data-access module, and AGENTS.md Rule 1 plus the `changing-the-db-schema` skill would need to be repointed; (b) leave both copies — hand-synced duplicate DDL meant a migration added to the documented file was silently never applied (`user_version` would never advance), the July audit's finding #7; (c) rewrite every importer to the new modules — 70 files of churn for no behavior change; the facade costs nothing.
-**Ref:** `storage/db.py`, `storage/schema/agent.py`, `docs/audits/2026-07-12-architecture-antipatterns.md` (finding #7)
 ### D037 — Destructive approval claims are ordered, consuming, and serial {#d037}
 **Date:** 2026-09-27
 **Chose:** Bind file approvals to final resolved candidate bytes, bind skill sends to
@@ -524,3 +519,11 @@ preventing scheduled, unknown, or retrieval-derived terminal work from silently
 downgrading below namespace isolation.
 **Ref:** `specs/harness-boundary-hardening/` R5/R6.7/R7.6,
 `inference/sandbox.py`, `inference/step_executor.py`
+
+---
+
+### D040 — agent.db schema lives in storage/schema/agent.py; storage/db.py is a re-export facade {#d040}
+**Date:** 2026-12-01
+**Chose:** Finish the PR #164 storage split. The split modules (`storage/schema/agent.py`, `storage/schema/analytics.py`, `storage/agent_db.py`, `storage/analytics_db.py`) — byte-identical to the code in `db.py` but imported by nothing — become the live implementation. `storage/db.py` shrinks from 1,299 lines to a definitions-free facade that re-exports `AgentDB`, `AnalyticsDB`, and the schema constants, so ~70 `from storage.db import …` call sites are untouched. `storage/schema/agent.py` is the schema source of truth, matching AGENTS.md Rule 1 as already written.
+**Rejected:** (a) Delete the orphans and keep everything in `db.py` (the July audit's other option, and the IG-10 handoff note's plan) — leaves a 1,300-line mixed DDL + data-access module, and AGENTS.md Rule 1 plus the `changing-the-db-schema` skill would need to be repointed; (b) leave both copies — hand-synced duplicate DDL meant a migration added to the documented file was silently never applied (`user_version` would never advance), the July audit's finding #7; (c) rewrite every importer to the new modules — 70 files of churn for no behavior change; the facade costs nothing.
+**Ref:** `storage/db.py`, `storage/schema/agent.py`, `docs/audits/2026-07-12-architecture-antipatterns.md` (finding #7)
