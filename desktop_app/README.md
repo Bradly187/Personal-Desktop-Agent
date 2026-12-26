@@ -35,9 +35,10 @@ renderer or the embedded pages.
 
 The logon scheduled task (`scripts/agent_watchdog.ps1`) also starts
 `main.py --chat`. Both orders are safe: watchdog-first → the shell attaches;
-shell-first → the watchdog's port-8765 guard exits cleanly. A simultaneous
-logon race self-limits (the losing python fails to bind; the watchdog gives up
-after 3 crashes). **If you adopt the shell as your entry point, disable the
+shell-first → the watchdog's port-8765 guard exits cleanly. In a simultaneous
+logon race, `main.py`'s single-instance lock (D040) lets one through; the other
+exits 0, so the watchdog stops cleanly and the shell waits for the winner and
+attaches. **If you adopt the shell as your entry point, disable the
 logon task** (`Disable-ScheduledTask`) — otherwise the shell will nearly always
 run in attached mode and owned-mode log capture never engages.
 

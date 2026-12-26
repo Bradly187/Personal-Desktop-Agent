@@ -18,6 +18,16 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+
+def _state_dir() -> Path:
+    """Per-user root for saga backups and the escalation sidecar.
+
+    One seam so tests/conftest.py can redirect both: rows a test leaves in the
+    real sidecar are imported into the live review queue at the next boot.
+    """
+    return Path.home() / ".claude"
+
+
 class SagaManager:
     def __init__(
         self,
@@ -57,8 +67,12 @@ class SagaManager:
         return type(self)._snapshot_for_write(str(decision.canonical_path))
 
     @staticmethod
+    def _default_escalation_sidecar() -> Path:
+        return _state_dir() / "escalations_pending.jsonl"
+
+    @staticmethod
     def _saga_dir() -> Path:
-        return Path.home() / ".claude" / "saga"
+        return _state_dir() / "saga"
 
     @classmethod
     def _snapshot_for_write(cls, path_str: Optional[str]) -> dict:

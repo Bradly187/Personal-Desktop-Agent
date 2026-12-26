@@ -22,8 +22,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import storage.db as db
 from storage.db import AgentDB
+from storage.repositories import common
 
 
 class _Result:
@@ -73,7 +73,7 @@ class _FakeConn:
 def _no_sleep(monkeypatch):
     async def _instant(*_a, **_k):
         return None
-    monkeypatch.setattr(db.asyncio, "sleep", _instant)
+    monkeypatch.setattr(common.asyncio, "sleep", _instant)
 
 
 def _db(conn) -> AgentDB:
@@ -126,3 +126,41 @@ async def test_non_lock_error_not_retried():
     )
     assert deleted == 0
     assert conn.delete_calls == 1           # a non-lock error fails fast (no retry)
+
+
+async def test_checkpointing_prune_commits_on_real_sqlite(tmp_path):
+    """The fakes above can't see SQLite's rule that a checkpoint inside the
+    connection's own write transaction fails with "database table is locked".
+    That made every startup prune of sensor_telemetry report failure."""
+    import aiosqlite
+    from storage.repositories.common import PruneRetryMixin
+
+    class _Repo(PruneRetryMixin):
+        pass
+
+    async with aiosqlite.connect(tmp_path / "t.db") as conn:
+        await conn.execute("PRAGMA journal_mode=WAL")
+        await conn.execute("CREATE TABLE t (ts REAL)")
+        await conn.executemany("INSERT INTO t VALUES (?)", [(1,), (2,), (99,)])
+        await conn.commit()
+        repo = _Repo()
+        repo._conn = conn
+
+        deleted = await repo._prune_with_retry(
+            "DELETE FROM t WHERE ts < ?", (50,), label="t", checkpoint=True)
+
+        assert deleted == 2
+        assert not conn.in_transaction
+
+
+async def test_checkpoint_failure_does_not_undo_a_committed_prune():
+    class _NoCheckpoint(_FakeConn):
+        def execute(self, sql, params=None):
+            if sql.strip().upper().startswith("PRAGMA"):
+                raise sqlite3.OperationalError("database table is locked")
+            return super().execute(sql, params)
+    conn = _NoCheckpoint(fail_times=0)
+    assert await _db(conn)._prune_with_retry(
+        "DELETE FROM x WHERE ts < ?", (0,), label="x", checkpoint=True) == 5
+    assert conn.delete_calls == 1
+    assert conn.commits == 1

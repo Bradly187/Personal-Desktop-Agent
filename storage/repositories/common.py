@@ -37,12 +37,7 @@ class PruneRetryMixin:
             try:
                 async with self._conn.execute(sql, params) as cur:
                     deleted = cur.rowcount or 0
-                if checkpoint:
-                    await self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
                 await self._conn.commit()
-                if deleted:
-                    log.info("AgentDB: pruned %d %s", deleted, label)
-                return deleted
             except Exception as exc:
                 if "lock" in str(exc).lower() and attempt < attempts:
                     log.debug(
@@ -54,7 +49,19 @@ class PruneRetryMixin:
                     continue
                 log.warning("AgentDB.prune %s failed: %s", label, exc)
                 return 0
+            if deleted:
+                log.info("AgentDB: pruned %d %s", deleted, label)
+            if checkpoint:
+                # Must follow the commit: SQLite refuses to checkpoint inside the
+                # connection's own write transaction ("database table is locked").
+                try:
+                    async with self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)"):
+                        pass
+                except Exception as exc:
+                    log.debug("AgentDB.prune %s: checkpoint skipped: %s", label, exc)
+            return deleted
         return 0
+
 
 def _pid_alive(pid) -> bool:
     try:

@@ -1778,6 +1778,17 @@ def main() -> None:
     from core.config_validation import check_approval_config_at_startup
     check_approval_config_at_startup()
 
+    # One agent at a time (D040). Before any model, DB or port is touched, and
+    # before the trace dump below so a refused start can't overwrite a real one.
+    # Exit code 0 is part of the contract: the watchdog reads it as "nothing to
+    # restart" and the Electron shell as "attach to the instance already starting".
+    if not args.measure_vram:
+        from core import single_instance
+        if not single_instance.acquire():
+            log.warning("Another agent instance is already running (pid %s) — exiting",
+                        single_instance.holder_pid())
+            return
+
     # Register a last-resort trace dump so the in-memory ring buffer survives
     # unclean exits (OOM, uncaught exception, kill -9 on parent process).
     # The graceful shutdown path uses flush_all() → DB instead; this file is a

@@ -134,7 +134,7 @@ Related: `../chat-workbench-parity/` (the chat UI this shell embeds), `../dashbo
 - **No bundler:** Monaco pinned to `0.52.2` (last release shipping the AMD `min/vs` build; 0.53+ is ESM-only), loaded via its AMD loader with a data-URL worker proxy; xterm pinned to 5.x (UMD builds). All assets from local `node_modules` — no CDN (repo convention).
 - **node-pty:** rebuilt against Electron ABI via `@electron/rebuild` postinstall; Win11 ConPTY, no winpty.
 - **Persistence:** none in `agent.db`; renderer state in localStorage; backend log at `logs/desktop_app_backend.log`.
-- **Watchdog interplay (documented, not automated):** watchdog-first → Shell attaches; Shell-first → watchdog's guard sees port 8765 and exits 0; simultaneous logon start → the losing python fails to bind, watchdog self-limits (3 crashes → clean give-up). Recommendation when adopting the Shell as entry point: `Disable-ScheduledTask` on the logon task. Orphan after a Shell crash: next launch attaches via `/health`.
+- **Watchdog interplay (documented, not automated):** watchdog-first → Shell attaches; Shell-first → watchdog's guard sees port 8765 and exits 0; simultaneous logon start → `main.py` takes a single-instance lock (D040); the losing python exits 0, so the watchdog stops cleanly and the Shell waits for the winner's `/health` and attaches. Recommendation when adopting the Shell as entry point: `Disable-ScheduledTask` on the logon task. Orphan after a Shell crash: next launch attaches via `/health`.
 
 ### Configuration (flat YAML — v1 constants, in-code)
 
