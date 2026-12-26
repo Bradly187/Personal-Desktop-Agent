@@ -425,7 +425,8 @@ class ChatServer:
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, self._host, self._port, reuse_address=True)
+        # Platform default for reuse_address — see IPadBridge.run().
+        site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
         self._running = True
         if self._event_bus is not None:

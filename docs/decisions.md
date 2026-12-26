@@ -9,6 +9,7 @@ See AGENTS.md Rule 12 for when and how to add entries.
 
 ## Index (newest first)
 
+- [D040 — 2026-12-26 — One agent per user, enforced by an OS file lock in main.py; the loser exits 0](#d040)
 - [D039 — 2026-09-27 — Containment is command-effective and trust only downgrades](#d039)
 - [D038 — 2026-09-27 — Remote approval windows seal before local fallback](#d038)
 - [D037 — 2026-09-27 — Destructive approval claims are ordered, consuming, and serial](#d037)
@@ -38,10 +39,9 @@ See AGENTS.md Rule 12 for when and how to add entries.
 - [D012 — 2026-06-25 — Conversation mode wake/sleep uses anchored equality, not fuzzy match](#d012)
 - [D011 — 2026-06-24 — DA_TRAJECTORY_REDUCE held OFF despite passing gate](#d011)
 - [D010 — 2026-06-22 — Self-skilling rung 4 (autonomous authoring) explicitly forbidden](#d010)
-- [D009 — 2026-06-27 — DevAgent saga uses per-step compensation, not whole-tree git stash](#d009)
 
 *Index holds the 30 most recent. Older entries remain in full in the body below and their
-anchors still resolve — D008 (Tester failure is a safe-observation), D007 (Critic pre-disk review), D006 (whole-file edit default),
+anchors still resolve — D009 (DevAgent per-step saga compensation), D008 (Tester failure is a safe-observation), D007 (Critic pre-disk review), D006 (whole-file edit default),
 D004 (L515 depth compensation), D003 (gemma4 general-domain slot), D002 (Bedrock-only
 cloud backend), and D001 (MOUSEDOWN/MOUSEUP synchronous) are still live; D001 is
 referenced from CLAUDE.md §Action Vocabulary.*
@@ -49,6 +49,24 @@ referenced from CLAUDE.md §Action Vocabulary.*
 ---
 
 ## Entries
+
+---
+
+### D040 — One agent per user, enforced by an OS file lock in main.py {#d040}
+**Date:** 2026-12-26
+**Chose:** `main.py` takes a per-user OS file lock (`core/single_instance.py`) before
+loading anything. A second instance exits 0. The Electron shell treats exit 0 during
+startup as "another instance is loading" and attaches to it. The bridge and chat
+server no longer force `reuse_address=True`.
+**Rejected:** (a) Better port or `/health` probes in each launcher: neither is up until
+the pipeline has loaded, so the race stays open. (b) A pidfile: stale after a crash.
+(c) A distinct non-zero exit code: the watchdog would count it as a crash and retry.
+**Why:** The logon task and the shell both launched a full agent on most startups. The
+documented backstop, "the losing python fails to bind", never worked because
+`reuse_address=True` lets two Windows processes share a port. The guard fails open if
+the lock file is unusable, because losing desktop control is worse than a duplicate.
+**Ref:** `core/single_instance.py`, `desktop_app/main/backend.js`,
+`specs/desktop-app-shell/requirements.md`
 
 ---
 

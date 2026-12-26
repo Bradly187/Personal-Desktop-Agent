@@ -1379,8 +1379,15 @@ class IPadBridge:
 
         runner = web.AppRunner(app)
         await runner.setup()
-        site = web.TCPSite(runner, self.host, self.port, reuse_address=True)
-        await site.start()
+        # No reuse_address=True: on Windows it lets two processes bind this port.
+        # asyncio's default already sets it on POSIX, where it is safe.
+        site = web.TCPSite(runner, self.host, self.port)
+        try:
+            await site.start()
+        except OSError as exc:
+            log.error("Bridge could not bind %s:%d (%s) — iPad control is unavailable",
+                      self.host, self.port, exc)
+            raise
 
         log.info("Bridge listening on %s:%d  (ws://%s:%d/ws)", self.host, self.port, self.host, self.port)
         log.info("Web client: http://%s:%d/", self.host, self.port)

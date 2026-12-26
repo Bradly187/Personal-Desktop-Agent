@@ -4,6 +4,8 @@
 //
 // Modes:  down -> starting -> owned      (we spawned it; we kill it on quit)
 //         down -> attached               (already healthy; NEVER killed by us)
+//         starting -> attached           (our child exited 0: main.py found another
+//                                         instance still loading, so wait for that one)
 // An owned child that dies is reported as down — restart policy belongs to the
 // watchdog, not the shell (spec R2.4).
 
@@ -87,9 +89,20 @@ async function ensureBackend() {
   });
   child.stdout.on("data", (b) => { logStream.write(b); pushLog(b); });
   child.stderr.on("data", (b) => { logStream.write(b); pushLog(b); });
-  child.on("exit", (code) => {
+  let yielded = false; // child exited 0 because another instance holds the lock
+  child.on("exit", async (code) => {
     logStream.end();
     child = null;
+    if (code === 0) {
+      yielded = true;
+      // Starting: the poll loop below keeps waiting for the other instance.
+      if (mode === "starting") return;
+      // Owned: /health may have been the other instance's all along.
+      if (mode === "owned" && (await health())) {
+        setMode("attached");
+        return;
+      }
+    }
     if (mode === "owned" || mode === "starting") {
       lastError = `backend exited with code ${code}`;
       setMode("down");
@@ -99,10 +112,10 @@ async function ensureBackend() {
   for (let i = 0; i < HEALTH_POLL_MAX_S; i++) {
     if (await health()) {
       auth.loadToken(); // first-ever run creates the token file during startup
-      setMode("owned");
+      setMode(yielded ? "attached" : "owned");
       return;
     }
-    if (!child) return; // crashed while starting; exit handler already reported
+    if (!child && !yielded) return; // crashed while starting; exit handler already reported
     await new Promise((r) => setTimeout(r, 1000));
   }
   lastError = `backend did not become healthy within ${HEALTH_POLL_MAX_S}s`;
