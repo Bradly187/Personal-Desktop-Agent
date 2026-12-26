@@ -357,9 +357,7 @@ class DevAgent:
             "DA_SAGA_ANNOUNCE", "1").strip().lower() in ("1", "true", "on", "yes")
         # Durable fallback store for escalations the DB can't accept (E4).
         # Instance attr so tests can redirect it off the real home dir.
-        self._escalation_sidecar_path: Path = (
-            Path.home() / ".claude" / "escalations_pending.jsonl"
-        )
+        self._escalation_sidecar_path: Path = SagaManager._default_escalation_sidecar()
         self._confirm_lock: asyncio.Lock = asyncio.Lock()
         # Concurrency guards: plan state (_plan_authorized/_cancel_event/
         # _current_goal/…) is per-plan instance state, so plans must never

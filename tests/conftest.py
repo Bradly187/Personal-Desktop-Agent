@@ -144,3 +144,15 @@ def restore_step_executor():
     se.apply_edit = orig_apply
     se.write_file = orig_write
     se.confirm_destructive_op = orig_confirm
+
+
+@pytest.fixture(autouse=True)
+def isolate_saga_state(tmp_path_factory, monkeypatch):
+    """Keep saga backups and the escalation sidecar out of the real ~/.claude.
+
+    The live agent imports that sidecar into its review queue at startup, so
+    anything a test leaves there shows up as a real pending escalation.
+    """
+    import inference.saga_manager as saga_manager
+    state_dir = tmp_path_factory.mktemp("claude_state")
+    monkeypatch.setattr(saga_manager, "_state_dir", lambda: state_dir)
