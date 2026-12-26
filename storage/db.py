@@ -28,7 +28,6 @@ Usage:
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from pathlib import Path
@@ -889,6 +888,7 @@ _DEFERRED_INDEXES: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 from storage.repositories.commands_repo import CommandsRepo
+from storage.repositories.common import PruneRetryMixin
 from storage.repositories.events_repo import EventsRepo
 from storage.repositories.gestures_repo import GesturesRepo
 from storage.repositories.goals_repo import GoalsRepo
@@ -907,7 +907,7 @@ from storage.repositories.telemetry_repo import TelemetryRepo
 from storage.repositories.voice_repo import VoiceRepo
 from storage.repositories.workflows_repo import WorkflowsRepo
 
-class AgentDB:
+class AgentDB(PruneRetryMixin):
     """Async SQLite wrapper for all operational pipeline writes.
 
     Always check `available` before calling methods — they are no-ops when
@@ -1088,50 +1088,6 @@ class AgentDB:
             self._conn = None
         self.available = False
 
-    async def _prune_with_retry(
-        self,
-        sql: str,
-        params: tuple,
-        *,
-        label: str,
-        checkpoint: bool = False,
-        attempts: int = 4,
-    ) -> int:
-        """Run a pruning DELETE, retrying briefly on a locked database.
-
-        ``PRAGMA busy_timeout`` only auto-retries ``SQLITE_BUSY``. A
-        ``"database table is locked"`` (``SQLITE_LOCKED``) — observed at startup
-        when a just-killed previous process still holds the WAL lock, or when a
-        checkpoint collides with a concurrent reader — is NOT retried by SQLite
-        itself, so the prune silently skipped and ``sensor_telemetry`` grew
-        unbounded. Back off and retry here. Stays non-fatal: returns 0 if every
-        attempt loses the race.
-        """
-        if not self._conn:
-            return 0
-        delay = 0.2
-        for attempt in range(1, attempts + 1):
-            try:
-                async with self._conn.execute(sql, params) as cur:
-                    deleted = cur.rowcount or 0
-                if checkpoint:
-                    await self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                await self._conn.commit()
-                if deleted:
-                    log.info("AgentDB: pruned %d %s", deleted, label)
-                return deleted
-            except Exception as exc:
-                if "lock" in str(exc).lower() and attempt < attempts:
-                    log.debug(
-                        "AgentDB.prune %s locked (attempt %d/%d) — retrying in %.1fs",
-                        label, attempt, attempts, delay,
-                    )
-                    await asyncio.sleep(delay)
-                    delay *= 2
-                    continue
-                log.warning("AgentDB.prune %s failed: %s", label, exc)
-                return 0
-        return 0
 
 # ---------------------------------------------------------------------------
 # AnalyticsDB — DuckDB analytical store
